@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import worker,{verifyIdToken} from '../src/worker.js';
-import {validateItem,balance,dateValid} from '../public/model.js';
+import {validateItem,balance,dateValid,validatePrivate,routerURL,privateGateway} from '../public/model.js';
 const base='https://home.example.test';
 const hash=async s=>Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))).toString('base64url');
 const id=()=>crypto.randomUUID();
 function database(){
   const db=new DatabaseSync(':memory:');
   db.exec(readFileSync(new URL('../migrations/0001_home.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('../migrations/0002_private_home.sql',import.meta.url),'utf8'));
   function prepare(sql){
     return {bind(...args){
       const statement=db.prepare(sql);
@@ -19,7 +20,7 @@ function database(){
   return {db,prepare,async batch(stmts){db.exec('BEGIN');try{const result=[];for(const s of stmts)result.push(await s.run());db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}};
 }
 async function fixture(){
-  const DB=database(),env={DB,APP_ORIGIN:base,ACCOUNTS_ISSUER:'https://atdev-accounts.onrender.com',ACCOUNTS_CLIENT_ID:'atdev-home',AI_ENABLED:'false'};
+  const DB=database(),env={DB,APP_ORIGIN:base,ACCOUNTS_ISSUER:'https://atdev-accounts.onrender.com',ACCOUNTS_CLIENT_ID:'atdev-home',AI_ENABLED:'false',HOME_PRIVATE_KEY:Buffer.alloc(32,42).toString('base64url')};
   const owner='A'.repeat(43),member='B'.repeat(43),outsider='C'.repeat(43),tokens=[owner,member,outsider];
   for(let i=0;i<3;i++){
     DB.db.prepare('INSERT INTO users VALUES(?,?,?)').run('user-'+i,'Persona '+i,1);
@@ -139,4 +140,36 @@ test('complete OAuth callback creates hashed local session and consumes state',a
   assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,0);
   const replay=await worker.fetch(new Request(url,{headers:{Cookie:browser}}),env);
   assert.match(replay.headers.get('location'),/auth_error=login/);
+});
+test('private addresses and router fields validate and only allow private gateway IPv4',()=>{
+  assert.equal(privateGateway('192.168.1.1'),true);
+  assert.equal(privateGateway('172.31.0.1'),true);
+  assert.equal(privateGateway('10.0.0.1'),true);
+  for(const value of ['8.8.8.8','127.0.0.1','169.254.1.1','172.32.0.1','192.168.1.1:80','192.168.001.1','https://192.168.1.1','192.168.1.256','router.local','192.168.1.1/a'])assert.equal(privateGateway(value),false,value);
+  assert.throws(()=>validatePrivate({gateway:'https://evil.example'}));
+  assert.equal(routerURL(validatePrivate({gateway:'192.168.1.1',protocol:'https'})),'https://192.168.1.1/');
+  assert.equal(routerURL({gateway:'8.8.8.8'}),null);
+});
+test('private profile ciphertext, owner-only access, separate from shared records and supports delete',async()=>{
+  const {req,DB,member,outsider}=await fixture();
+  const {id}=await (await req('/api/homes',{method:'POST',body:{name:'Casa'}})).json();
+  const path='/api/homes/'+id;
+  const {code}=await (await req(path+'/invites',{method:'POST',body:{}})).json();
+  await req('/api/join',{method:'POST',token:member,body:{code}});
+  const privatePath=path+'/private';
+  assert.equal((await req(privatePath,{token:member})).status,403);
+  assert.equal((await req(privatePath,{token:outsider})).status,404);
+  const profile={street:'Dirección ficticia',gateway:'192.168.1.1',protocol:'https',plan:300,download:270.5};
+  const saved=await req(privatePath,{method:'PATCH',body:{profile,version:null}});
+  assert.equal(saved.status,200);
+  const ciphertext=DB.db.prepare('SELECT ciphertext FROM home_private WHERE home_id=?').get(id).ciphertext;
+  assert.ok(!ciphertext.includes(profile.street)&&!ciphertext.includes(profile.gateway));
+  const read=await (await req(privatePath)).json();assert.equal(read.profile.street,profile.street);
+  assert.equal(read.profile.download,270.5);
+  assert.equal((await req(privatePath,{method:'PATCH',body:{profile,version:null}})).status,409);
+  assert.equal((await req(privatePath,{method:'PATCH',token:member,body:{profile,version:read.version}})).status,403);
+  assert.deepEqual(await (await req(path+'/items',{token:member})).json(),[]);
+  assert.equal((await req(privatePath,{method:'DELETE',token:member})).status,403);
+  assert.equal((await req(privatePath,{method:'DELETE'})).status,200);
+  assert.equal((await (await req(privatePath)).json()).profile,null);
 });

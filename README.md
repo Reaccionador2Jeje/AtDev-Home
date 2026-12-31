@@ -2,8 +2,10 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.1.0
+## Versión 0.2.0
 
+- Dirección opcional del hogar y ficha privada de red, exclusivos del administrador. Datos cifrados con AES-256-GCM y clave de servidor. No se almacenan contraseñas del router ni se envían datos a IA.
+- Portal local del router mediante una IP privada IPv4 introducida manualmente, estimación básica de conexión y registro manual de mediciones. No escanea ni cambia el router.
 - Inicio y vista general, calendario mensual, tareas y lista de compras.
 - Registro de ingresos/gastos (CLP), saldo mensual, despensa con vencimientos, recetas, menú por fecha y notas.
 - Inventario manual de dispositivos y habitaciones (no control domótico).
@@ -24,13 +26,13 @@ Visita http://localhost:8765 y pulsa **Probar sin cuenta**. Los cambios se guard
 
 ## Despliegue en Cloudflare Workers
 
-El Worker sirve tanto el sitio como la API, con el mismo origen. No requiere VPS ni un computador encendido permanentemente. El ID de D1 y la URL final todavía deben configurarse; no se incluyen credenciales ni recursos remotos inventados.
+El Worker sirve tanto el sitio como la API, con el mismo origen. No requiere VPS ni un computador encendido permanentemente. La instancia oficial está publicada en [AtDev Home](https://atdev-home.cristopheriguaran-7.workers.dev/). D1 y Accounts están configurados en producción. No se incluyen credenciales. Las instrucciones siguientes sirven para mantener el despliegue o crear otro independiente.
 
 1. Instala Node.js 24 y ejecuta `npm install`, `npx wrangler login`.
-2. Crea el almacenamiento: `npx wrangler d1 create atdev-home`. Copia el UUID real a `database_id` en `wrangler.toml`.
+2. Para otra instancia, crea otro almacenamiento (la instancia oficial ya existe): `npx wrangler d1 create atdev-home`. Copia el UUID real a `database_id` en `wrangler.toml`.
 3. Para desarrollo, ejecuta `npm run db:local` y `npm run dev`. El modo de prueba no requiere OAuth. No uses datos privados en la base de desarrollo.
-4. Para producción, ajusta `APP_ORIGIN` a la URL HTTPS exacta de Home, sin barra final, y conserva `ACCOUNTS_ISSUER` si usas el servidor Render de AtDev Accounts.
-5. Registra el cliente OIDC (ver abajo), ejecuta `npm run db:remote` y `npm run deploy`.
+4. En una instalación diferente, ajusta `APP_ORIGIN` a la URL HTTPS exacta de Home, sin barra final, y conserva `ACCOUNTS_ISSUER` si usas el servidor Render de AtDev Accounts.
+5. Registra el cliente OIDC si creas otra instancia (ver abajo), configura un secreto de 32 bytes en formato base64url sin padding con `npx wrangler secret put HOME_PRIVATE_KEY` y conserva el mismo secreto en siguientes despliegues. La pérdida de la clave impide descifrar fichas existentes. En producción oficial ya está configurado. Ejecuta `npm run db:remote` y `npm run deploy`.
 6. Abre `/api/health` y comprueba acceso, creación de dos hogares, aislamiento, invitación, cierre de sesión y expiración.
 7. Solo cuando revises los términos, cuotas y costes de Workers AI, cambia `AI_ENABLED` a `"true"` y redespliega. Tiene límite inicial de 10 preguntas por usuario y 50 globales por día UTC; no es garantía de gratuidad. Revisa y ajusta estos valores conforme al presupuesto. Puedes retirar la sección `[ai]` si no usarás IA.
 
@@ -44,19 +46,19 @@ En el servidor AtDev Accounts, un administrador registra **un cliente público**
 {
   "client_id": "atdev-home",
   "name": "AtDev Home",
-  "redirect_uris": ["https://atdev-home.TU-SUBDOMINIO.workers.dev/auth/callback"],
+  "redirect_uris": ["https://atdev-home.cristopheriguaran-7.workers.dev/auth/callback"],
   "scopes": ["openid", "profile"],
   "public": true
 }
 ```
 
-Usa el mecanismo protegido `SEED_CLIENTS` o la API administrativa según la documentación de [AtDev Accounts](https://github.com/Reaccionador2Jeje/atdev-accounts). Para pruebas OAuth locales, registra también `http://localhost:8787/auth/callback` (solo en el cliente de desarrollo). Si la administración genera un client ID distinto, configura ese valor en Home. No coloques secretos de administrador en este repositorio. No se ha cambiado el servicio Accounts ni registrado un cliente remoto desde esta implementación.
+Usa el mecanismo protegido `SEED_CLIENTS` o la API administrativa según la documentación de [AtDev Accounts](https://github.com/Reaccionador2Jeje/atdev-accounts). Para pruebas OAuth locales, registra también `http://localhost:8787/auth/callback` (solo en el cliente de desarrollo). Si la administración genera un client ID distinto, configura ese valor en Home. No coloques secretos de administrador en este repositorio. El cliente público atdev-home se registró en la base de datos de producción de AtDev Accounts con la URL oficial; los demás clientes no se modificaron. No es necesario registrarlo de nuevo en producción.
 
 ### Seguridad y funcionamiento
 
 La cookie no contiene el token del proveedor; Home valida firma RS256, issuer, audiencia, expiración y nonce del ID token, consulta UserInfo, comprueba que coincida el subject y crea una sesión local opaca con hash en D1. La sesión no dura más que el acceso del proveedor ni más de una hora; no hay refresh token. El cierre de sesión es local a Home, no cierra sesión en Accounts. Cambios o revocaciones en Accounts después del login pueden tardar hasta que expire la sesión local.
 
-Las operaciones de escritura requieren origen idéntico y todas las rutas de datos verifican pertenencia al hogar. Solamente un administrador invita o quita miembros. Los usuarios con acceso al hogar pueden editar todos sus registros, incluyendo economía y notas; no hay permisos por herramienta. Las invitaciones son códigos aleatorios, se guardan con hash y son de un uso. Los registros se editan con comprobación de versión y el botón Actualizar sincroniza los cambios. Se establecen límites de registros e invitaciones. No hay notificaciones push, control de dispositivos, cifrado de extremo a extremo ni sincronización sin conexión en la versión inicial. No usar para información crítica; antes de ofrecer el servicio al público, revisar privacidad, eliminación de cuentas, mecanismos de soporte, seguridad, copias y cuotas.
+Las operaciones de escritura requieren origen idéntico y todas las rutas de datos verifican pertenencia al hogar. Solamente un administrador invita o quita miembros. Los usuarios con acceso al hogar pueden editar todos sus registros, incluyendo economía y notas; no hay permisos por herramienta. Las invitaciones son códigos aleatorios, se guardan con hash y son de un uso. Los registros se editan con comprobación de versión y el botón Actualizar sincroniza los cambios. Se establecen límites de registros e invitaciones. Los datos de la ficha privada se almacenan cifrados en D1. No son cifrado de extremo a extremo: el Worker autorizado puede descifrarlos. Solo el administrador del hogar puede acceder, modificar o borrar esta ficha. No se adjunta en exportaciones ni consultas del asistente. No hay notificaciones push, control de dispositivos, cifrado de extremo a extremo ni sincronización sin conexión en la versión inicial. No usar para información crítica; antes de ofrecer el servicio al público, revisar privacidad, eliminación de cuentas, mecanismos de soporte, seguridad, copias y cuotas.
 
 ## Pruebas
 
@@ -65,7 +67,7 @@ npm run check
 npm test
 ```
 
-Las pruebas usan SQLite de Node como sustituto local de la interfaz D1 y cubren validación, autorización, invitaciones, conflictos, límites de IA, firma OIDC y callback completo simulado. GitHub Actions también ejecuta una prueba de navegador con Chromium para el sitio local. La prueba contra D1 real, Accounts real y Workers AI real requiere las configuraciones de producción anteriores.
+Las pruebas usan SQLite de Node como sustituto local de la interfaz D1 y cubren validación, autorización, invitaciones, conflictos, límites de IA, firma OIDC, callback completo simulado, validación de IP privada, cifrado y permisos de la ficha. GitHub Actions también ejecuta una prueba de navegador con Chromium para el sitio local. Se comprobó el endpoint /api/health y la redirección de OAuth al portal real. La prueba con un usuario real requiere que la persona inicie sesión; no se utilizaron credenciales de prueba en producción. Workers AI permanece deshabilitado.
 
 ## Estructura
 

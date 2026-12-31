@@ -1,4 +1,4 @@
-import {sections,validateItem,balance,money,today} from './model.js';
+import {sections,validateItem,balance,money,today,privateFields,validatePrivate,routerURL} from './model.js';
 const $=s=>document.querySelector(s), view=$('#view'), notices=$('#notices');
 function h(tag,attrs={},...children){
   const el=document.createElement(tag);
@@ -44,7 +44,7 @@ function account(){
   else bar.append(h('a',{href:'/auth/login'},'Entrar con AtDev Accounts'));
 }
 function tools(){
-  const rows=[['panel','Vista general'],...Object.entries(sections).map(([k,v])=>[k,v.name]),['assistant','Asistente IA']];
+  const rows=[['panel','Vista general'],...Object.entries(sections).map(([k,v])=>[k,v.name]),['network','Dirección y red del hogar'],['assistant','Asistente IA']];
   $('#tools').replaceChildren(...rows.map(([key,label])=>link(label,key,current===key?'active':'')));
   document.querySelectorAll('nav a').forEach(a=>{const on=a.getAttribute('href')==='#'+current;a.classList.toggle('active',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
 }
@@ -107,7 +107,8 @@ function panel(){
       h('article',{},h('h3',{},link('Próximos eventos','events')),upcoming.length?h('ul',{class:'summary-list'},upcoming.map(i=>h('li',{},i.data.date+' · '+i.data.title))):p('No hay eventos próximos.')),
       h('article',{},h('h3',{},link('Despensa','pantry')),near.length?h('ul',{class:'summary-list'},near.slice(0,5).map(i=>h('li',{},i.data.title+' · '+i.data.date))):p('No hay vencimientos próximos.')),
       h('article',{},h('h3',{},link('Menú semanal','meals')),p('Organiza las comidas y guarda tus platos favoritos.')),
-      h('article',{},h('h3',{},link('Asistente','assistant')),p('Preguntas cotidianas y ayuda para organizarte.'))
+      h('article',{},h('h3',{},link('Asistente','assistant')),p('Preguntas cotidianas y ayuda para organizarte.')),
+      h('article',{},h('h3',{},link('Dirección y red del hogar','network')),p('Ficha privada, mediciones y acceso local al router para el administrador.'))
     ),
     h('h2',{},'Todas las herramientas'),
     h('div',{class:'section-grid'},Object.entries(sections).map(([key,s])=>h('article',{},h('h3',{},link(s.name,key)),p(s.description))))
@@ -207,6 +208,57 @@ async function familyPage(){
     h('h2',{},'Unirse a un hogar'),simpleForm('Código de invitación','Unirme',async value=>{await api('/join','POST',{code:value.trim()});lastNotice='';await refreshHomes();})
   ];
 }
+function networkField(fieldData,profile){
+  const [key,label,type,required,options]=fieldData;
+  if(type==='number')return h('div',{class:'field'},h('label',{for:'f-'+key},label),h('input',{name:key,id:'f-'+key,type:'number',min:0,max:100000,step:'0.01',value:profile[key]??''}));
+  return field(key,label,type,required,options,profile[key]);
+}
+async function networkPage(){
+  if(demo)return [...title('Dirección y red del hogar','Esta ficha contiene información privada. No se guarda en el modo de prueba.'),p('En la versión con cuenta, solo el administrador del hogar puede ver, modificar y borrar esta ficha.'),enter()];
+  if(!canUse())return gate();
+  const selected=homes.find(x=>x.id===active);
+  if(selected?.role!=='owner')return [...title('Dirección y red del hogar'),homePicker(),p('Solo el administrador puede administrar la información privada y el router de este hogar.','notice')];
+  let record;
+  try{record=await api('/homes/'+active+'/private');}catch(e){return [...title('Dirección y red del hogar'),homePicker(),p(e.message,'error')];}
+  const profile=record.profile||validatePrivate({}),uri=routerURL(profile);
+  const status=h('div',{class:'notice',role:'status'},'Pulsa Comprobar conexión para consultar la información disponible en tu navegador.');
+  const check=()=>{
+    const c=navigator.connection;
+    const detail=[navigator.onLine?'El navegador indica que hay conexión.':'El navegador indica que está sin conexión.'];
+    if(c?.effectiveType)detail.push('Tipo de conexión estimado: '+c.effectiveType+'.');
+    if(Number.isFinite(c?.downlink))detail.push('Descarga estimada por el navegador: '+c.downlink+' Mbps.');
+    if(Number.isFinite(c?.rtt))detail.push('Latencia estimada por el navegador: '+c.rtt+' ms.');
+    detail.push('Esto no comprueba el router ni mide la velocidad real.');
+    status.replaceChildren(...detail.map(x=>p(x)));
+  };
+  const form=h('form',{class:'form',onsubmit:e=>{
+    e.preventDefault();const data={};
+    for(const [key,,type] of privateFields){const value=e.currentTarget.elements.namedItem(key).value;data[key]=type==='number'?(value===''?null:Number(value)):value;}
+    perform(async()=>{await api('/homes/'+active+'/private','PATCH',{profile:validatePrivate(data),version:record.version});},'Ficha privada guardada.');
+  }},
+  h('h3',{},'Ubicación del hogar'),
+  p('La dirección exacta es opcional. Guárdala únicamente con el permiso de tu familia. No se comparte con miembros, con la IA ni en la exportación general.','muted'),
+  privateFields.slice(0,5).map(f=>networkField(f,profile)),
+  h('h3',{},'Conexión y router'),
+  p('Escribe la dirección IP privada que aparece como puerta de enlace en los ajustes de Wi-Fi. Nunca introduzcas una contraseña del router.','muted'),
+  privateFields.slice(5,10).map(f=>networkField(f,profile)),
+  h('h3',{},'Mediciones y mantenimiento'),
+  p('Registra manualmente resultados de una prueba de velocidad que hayas realizado en tu red. No se ejecutan escaneos.','muted'),
+  privateFields.slice(10).map(f=>networkField(f,profile)),
+  h('div',{class:'form-actions'},h('button',{type:'submit',class:'primary'},'Guardar ficha privada')));
+  const percent=profile.plan>0&&profile.download!==null?Math.round(profile.download/profile.plan*100):null;
+  return [...title('Dirección y red del hogar','Administra la información del hogar y consulta la red doméstica.'),homePicker(),
+    p('Ficha exclusiva del administrador. El servidor guarda los datos cifrados; no los utiliza para buscar dispositivos ni controlar el router.','notice'),
+    h('h2',{},'Estado de la conexión'),status,button('Comprobar conexión',check),
+    stats(stat('Plan contratado',profile.plan!==null?profile.plan+' Mbps':'Sin datos'),stat('Última descarga medida',profile.download!==null?profile.download+' Mbps':'Sin datos'),stat('Relación con el plan',percent!==null?percent+' %':'Sin datos')),
+    h('h2',{},'Administración local del router'),p('Conéctate a tu propia red Wi-Fi y, si tienes autorización, abre la interfaz del fabricante. Home no envía comandos ni abre puertos. El router pedirá sus propias credenciales.'),
+    uri?h('a',{href:uri,target:'_blank',rel:'noopener noreferrer',class:'button primary'},'Abrir panel local del router ↗'):p('Guarda primero una dirección IP privada del router.','muted'),
+    uri&&profile.protocol==='http'?p('La interfaz utiliza HTTP sin cifrar; úsala solo dentro de tu propia red y consulta al proveedor si ofrece HTTPS.','notice'):null,
+    h('h2',{},'Ficha privada'),form,
+    record.profile?button('Eliminar ficha privada',()=>{if(confirm('¿Eliminar la dirección y toda la ficha privada de red?'))perform(()=>api('/homes/'+active+'/private','DELETE'),'Ficha privada eliminada.');},'danger'):null,
+    h('h2',{},'Revisión de seguridad'),h('ul',{class:'summary-list'},h('li',{},'Comprueba que el router utilice WPA2 o WPA3.'),h('li',{},'Mantén actualizado su firmware mediante el fabricante o proveedor.'),h('li',{},'No actives administración remota desde Internet ni compartas credenciales.'),h('li',{},'Consulta los cambios de configuración con el propietario de la red.'))
+  ];
+}
 function assistantPage(){
   const conversation=h('div',{class:'conversation','aria-live':'polite'},chat.length?chat.map(m=>h('div',{class:'message'},h('b',{},m.role),p(m.text))):p('Hola. ¿En qué te puedo ayudar?','muted'));
   const ready=Boolean(user&&aiEnabled);
@@ -230,9 +282,9 @@ function settings(){
 }
 function information(page){
   if(page==='help')return [...title('Guía de uso'),h('ol',{class:'summary-list'},h('li',{},'Inicia sesión con tu AtDev Account o prueba sin cuenta.'),h('li',{},'En Mi familia, crea un hogar o copia un código de invitación.'),h('li',{},'Invita a quienes quieras que compartan tus registros.'),h('li',{},'En cada herramienta, usa Añadir, Editar y Eliminar. Puedes actualizar los datos para ver cambios de otros familiares.'),h('li',{},'El asistente necesita una cuenta, tu permiso y un servidor configurado.')),
-    h('h2',{},'Preguntas frecuentes'),h('h3',{},'¿Necesito instalar algo?'),p('No. Utiliza el navegador de tu celular o computador.'),h('h3',{},'¿Se pueden controlar luces?'),p('No todavía. Mi casa permite anotar aparatos, habitaciones y estados manuales.'),h('h3',{},'¿Puedo usarlo sin cuenta?'),p('Sí, en modo de prueba. Los datos quedan en el navegador, no se comparten.'),links(link('Mi familia','family','button'),link('Inicio','inicio','button'))];
-  if(page==='privacy')return [...title('Privacidad'),p('En modo de prueba los datos se almacenan localmente en el navegador. En modo con cuenta, los registros se guardan en el servicio Home y se comparten con los miembros autorizados del hogar.'),p('AtDev Accounts proporciona la identidad y el nombre de usuario mediante OAuth. Home conserva una sesión temporal y no guarda contraseñas ni tokens de acceso del proveedor.'),p('El asistente envía solo la consulta que escribes a Workers AI con tu autorización; no adjunta tus registros del hogar. No escribas datos privados. Las respuestas no se guardan en el servidor de Home.'),p('Evita guardar información sensible. La exportación crea un archivo en tu dispositivo. Un administrador puede quitar acceso a otros miembros. El borrado completo de datos de una cuenta requiere una operación administrativa; esta versión no tiene borrado automático de cuenta.')];
-  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Código abierto'),p('Versión 0.1.0. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
+    h('h2',{},'Preguntas frecuentes'),h('h3',{},'¿Necesito instalar algo?'),p('No. Utiliza el navegador de tu celular o computador.'),h('h3',{},'¿Puedo administrar el router?'),p('La ficha privada permite anotar la dirección, el proveedor, la IP privada y mediciones de red; puede abrir el panel del router desde tu propia Wi-Fi. No escanea ni modifica equipos.'),h('h3',{},'¿Se pueden controlar luces?'),p('No todavía. Mi casa permite anotar aparatos, habitaciones y estados manuales.'),h('h3',{},'¿Puedo usarlo sin cuenta?'),p('Sí, en modo de prueba. Los datos quedan en el navegador, no se comparten.'),links(link('Mi familia','family','button'),link('Inicio','inicio','button'))];
+  if(page==='privacy')return [...title('Privacidad'),p('En modo de prueba los datos se almacenan localmente en el navegador. En modo con cuenta, los registros se guardan en el servicio Home y se comparten con los miembros autorizados del hogar.'),p('AtDev Accounts proporciona la identidad y el nombre de usuario mediante OAuth. Home conserva una sesión temporal y no guarda contraseñas ni tokens de acceso del proveedor.'),p('El asistente envía solo la consulta que escribes a Workers AI con tu autorización; no adjunta tus registros del hogar. No escribas datos privados. Las respuestas no se guardan en el servidor de Home.'),p('La ficha de dirección y red es opcional y exclusiva del administrador. Se cifra en el servidor, no se adjunta a consultas de IA y no aparece en la exportación general. No se almacenan contraseñas Wi-Fi. Puedes borrar esa ficha desde su página.'),p('Evita guardar información sensible. La exportación crea un archivo en tu dispositivo. Un administrador puede quitar acceso a otros miembros. El borrado completo de datos de una cuenta requiere una operación administrativa; esta versión no tiene borrado automático de cuenta.')];
+  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Código abierto'),p('Versión 0.2.0. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
 }
 async function render(){
   const ticket=++rendered;
@@ -244,6 +296,7 @@ async function render(){
     try{content=await familyPage();}catch(e){content=[...title('Mi familia'),p(e.message,'error')];}
   }else if(current==='settings')content=settings();
   else if(current==='assistant')content=assistantPage();
+  else if(current==='network'){try{content=await networkPage();}catch(e){content=[...title('Dirección y red del hogar'),p(e.message,'error')];}}
   else if(current==='panel'||Object.hasOwn(sections,current)){
     if(!canUse())content=user?[...title('Configura tu hogar'),p('Crea un hogar privado o únete a uno para empezar.'),link('Ir a Mi familia','family','button primary')]:gate();
     else content=current==='panel'?panel():sectionPage(current);

@@ -1,6 +1,7 @@
-import { sections, validateItem } from '../public/model.js';
+import { sections, validateItem, validatePrivate } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
+const VERSION='0.2.0';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -114,9 +115,48 @@ async function ai(req,env,user){
     return json({answer:result.response});
   }catch{fail(503,'El asistente no pudo responder. Inténtalo más tarde.');}
 }
+async function privateKey(env){
+  try{
+    const bytes=from64(env.HOME_PRIVATE_KEY||'');
+    if(bytes.length!==32)throw Error('bad key');
+    return await crypto.subtle.importKey('raw',bytes,{name:'AES-GCM'},false,['encrypt','decrypt']);
+  }catch{fail(503,'El almacenamiento privado aún no está configurado.');}
+}
+async function privateProfile(req,env,user,home){
+  await membership(env,user,home,true);
+  const method=req.method;
+  if(method==='DELETE'){
+    await run(env,'DELETE FROM home_private WHERE home_id=?',home);return json({ok:true});
+  }
+  const key=await privateKey(env),aad=encoder.encode('atdev-home-private-v1:'+home);
+  const row=await one(env,'SELECT ciphertext,updated_at FROM home_private WHERE home_id=?',home);
+  if(method==='GET'){
+    if(!row)return json({profile:null,version:null});
+    try{
+      const [nonce,cipher,extra]=row.ciphertext.split('.');
+      if(extra!==undefined)throw Error('bad record');
+      const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:from64(nonce),additionalData:aad},key,from64(cipher));
+      return json({profile:validatePrivate(JSON.parse(decoder.decode(plain))),version:row.updated_at});
+    }catch{fail(503,'No se pudo descifrar la ficha privada.');}
+  }
+  if(method==='PATCH'){
+    const {profile,version}=await body(req);
+    let valid;try{valid=validatePrivate(profile);}catch(e){fail(400,e.message);}
+    if(version!==(row?.updated_at??null))fail(409,'La ficha cambió. Vuelve a cargar los datos.');
+    const iv=crypto.getRandomValues(new Uint8Array(12));
+    const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},key,encoder.encode(JSON.stringify(valid)));
+    const sealed=b64(iv)+'.'+b64(cipher),stamp=Math.max(now(),(row?.updated_at??0)+1);
+    let result;
+    if(row)result=await run(env,'UPDATE home_private SET ciphertext=?,updated_at=? WHERE home_id=? AND updated_at=?',sealed,stamp,home,version);
+    else result=await run(env,'INSERT OR IGNORE INTO home_private VALUES(?,?,?)',home,sealed,stamp);
+    if(!result.meta.changes)fail(409,'La ficha cambió. Vuelve a cargar los datos.');
+    return json({ok:true,version:stamp});
+  }
+  fail(405,'Método no permitido.');
+}
 async function api(req,env,path){
   const method=req.method;
-  if(path==='/api/health'&&method==='GET')return json({ok:true,version:'0.1.0',accountsConfigured:configured(req,env),databaseBound:!!env.DB});
+  if(path==='/api/health'&&method==='GET')return json({ok:true,version:VERSION,accountsConfigured:configured(req,env),databaseBound:!!env.DB,privateProfileConfigured:typeof env.HOME_PRIVATE_KEY==='string'&&env.HOME_PRIVATE_KEY.length===43});
   if(!['GET','POST','PATCH','DELETE'].includes(method))fail(405,'Método no permitido.');
   if(method!=='GET')requireSameOrigin(req);
   if(path==='/api/session'&&method==='GET'){
@@ -147,10 +187,11 @@ async function api(req,env,path){
     if(!result[1].meta.changes)fail(404,'Invitación no válida, vencida o sin cupo.');
     return json({ok:true});
   }
-  const match=path.match(/^\/api\/homes\/([a-f0-9-]{36})(?:\/(items|members|invites)(?:\/([^/]+))?)?$/);
+  const match=path.match(/^\/api\/homes\/([a-f0-9-]{36})(?:\/(items|members|invites|private)(?:\/([^/]+))?)?$/);
   if(!match)fail(404,'No encontrado.');
   const [,home,resource,item]=match;
   await membership(env,user,home);
+  if(resource==='private'&&!item)return privateProfile(req,env,user,home);
   if(!resource&&method==='PATCH'){
     await membership(env,user,home,true);const {name}=await body(req);
     await run(env,'UPDATE homes SET name=? WHERE id=?',homeName(name),home);return json({ok:true});

@@ -52,3 +52,58 @@ export function balance(items,month){
 }
 export const money = n => new Intl.NumberFormat('es-CL',{style:'currency',currency:'CLP',maximumFractionDigits:0}).format(n);
 export const today = () => {const d=new Date();return [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');};
+
+// Router links are deliberately limited to an explicitly entered RFC1918 IPv4.
+// No hostnames, public IPs, ports, paths, credentials or automatic probing.
+export function privateGateway(value){
+  if(typeof value!=='string'||!/^\d{1,3}(\.\d{1,3}){3}$/.test(value))return false;
+  const a=value.split('.').map(Number);
+  if(a.some((n,i)=>n>255||String(n)!==value.split('.')[i]))return false;
+  return a[0]===10||(a[0]===172&&a[1]>=16&&a[1]<=31)||(a[0]===192&&a[1]===168);
+}
+export const privateFields=[
+  ['street','Dirección de la casa (opcional)','text'],
+  ['city','Comuna o ciudad','text'],
+  ['region','Región','text'],
+  ['country','País','text'],
+  ['postal','Código postal','text'],
+  ['isp','Proveedor de Internet','text'],
+  ['router','Marca y modelo del router','text'],
+  ['gateway','Dirección IP privada del router','text'],
+  ['protocol','Protocolo de administración','select',false,['https','http']],
+  ['ssid','Nombre de la red Wi-Fi (sin contraseña)','text'],
+  ['plan','Velocidad contratada (Mbps)','number'],
+  ['download','Última descarga medida (Mbps)','number'],
+  ['upload','Última subida medida (Mbps)','number'],
+  ['latency','Última latencia medida (ms)','number'],
+  ['checked','Fecha de la medición','date'],
+  ['security','Configuración Wi-Fi','select',false,['Desconocida','WPA3','WPA2','WPA2/WPA3','Otra']],
+  ['guest','Red de invitados','select',false,['Desconocida','Activada','Desactivada']],
+  ['firmware','Última revisión de firmware','date'],
+  ['notes','Notas privadas (no incluyas claves)','textarea']
+];
+export function validatePrivate(input){
+  if(!input||typeof input!=='object'||Array.isArray(input))throw Error('Datos no válidos.');
+  const result={};
+  for(const [key,label,type,,options] of privateFields){
+    let value=input[key];
+    if(type==='number'){
+      if(value===null||value===undefined||value===''){result[key]=null;continue;}
+      if(typeof value!=='number'||!Number.isFinite(value)||value<0||value>100000)throw Error(label+' no válido.');
+      result[key]=Math.round(value*100)/100;continue;
+    }
+    if(value==null)value='';
+    if(typeof value!=='string')throw Error(label+' no válido.');
+    value=value.trim();
+    if(value.length>(type==='textarea'?2000:200))throw Error(label+' demasiado largo.');
+    if(type==='date'&&value&&!dateValid(value))throw Error(label+' no válida.');
+    if(type==='select'){value=value||options[0];if(!options.includes(value))throw Error(label+' no válido.');}
+    if(key==='gateway'&&value&&!privateGateway(value))throw Error('Usa una IP privada IPv4 de tu propia red, sin puerto ni URL.');
+    result[key]=value;
+  }
+  return result;
+}
+export function routerURL(profile){
+  if(!privateGateway(profile?.gateway))return null;
+  return (profile.protocol==='http'?'http':'https')+'://'+profile.gateway+'/';
+}

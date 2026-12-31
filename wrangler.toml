@@ -10,16 +10,16 @@ run_worker_first = ["/api/*", "/auth/*"]
 [vars]
 ACCOUNTS_ISSUER = "https://atdev-accounts.onrender.com"
 ACCOUNTS_CLIENT_ID = "atdev-home"
-# Set to https://atdev-home.<your-subdomain>.workers.dev (no trailing slash).
-# APP_ORIGIN = "https://atdev-home.YOUR-SUBDOMAIN.workers.dev"
+# Production origin; override for an independently registered development instance.
+APP_ORIGIN = "https://atdev-home.cristopheriguaran-7.workers.dev"
 AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
 AI_ENABLED = "false"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "atdev-home"
-# Replace using the UUID returned by wrangler d1 create atdev-home.
-database_id = "00000000-0000-0000-0000-000000000000"
+# Official atdev-home D1 database. Use another UUID for independent deployments.
+database_id = "8fab3509-34fe-4daa-9456-3565c2d42225"
 migrations_dir = "migrations"
 
 [ai]
@@ -27,5 +27,9 @@ binding = "AI"
 
 [observability]
 enabled = true
-[observability.traces]
+[observability.logs]
 enabled = true
+invocation_logs = false
+redact_query_string = true
+[observability.traces]
+enabled = false
