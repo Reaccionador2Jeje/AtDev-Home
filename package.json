@@ -1,0 +1,20 @@
+{
+  "name": "atdev-home",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/home.test.js",
+    "check": "node --check src/worker.js && node --check public/app.js && node --check public/model.js",
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:local": "wrangler d1 migrations apply atdev-home --local",
+    "db:remote": "wrangler d1 migrations apply atdev-home --remote"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

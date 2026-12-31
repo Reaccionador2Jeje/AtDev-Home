@@ -1,0 +1,142 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {readFileSync} from 'node:fs';
+import worker,{verifyIdToken} from '../src/worker.js';
+import {validateItem,balance,dateValid} from '../public/model.js';
+const base='https://home.example.test';
+const hash=async s=>Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))).toString('base64url');
+const id=()=>crypto.randomUUID();
+function database(){
+  const db=new DatabaseSync(':memory:');
+  db.exec(readFileSync(new URL('../migrations/0001_home.sql',import.meta.url),'utf8'));
+  function prepare(sql){
+    return {bind(...args){
+      const statement=db.prepare(sql);
+      return {first:async()=>statement.get(...args)??null,all:async()=>({results:statement.all(...args)}),run:async()=>({meta:{changes:Number(statement.run(...args).changes)}})};
+    }};
+  }
+  return {db,prepare,async batch(stmts){db.exec('BEGIN');try{const result=[];for(const s of stmts)result.push(await s.run());db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}};
+}
+async function fixture(){
+  const DB=database(),env={DB,APP_ORIGIN:base,ACCOUNTS_ISSUER:'https://atdev-accounts.onrender.com',ACCOUNTS_CLIENT_ID:'atdev-home',AI_ENABLED:'false'};
+  const owner='A'.repeat(43),member='B'.repeat(43),outsider='C'.repeat(43),tokens=[owner,member,outsider];
+  for(let i=0;i<3;i++){
+    DB.db.prepare('INSERT INTO users VALUES(?,?,?)').run('user-'+i,'Persona '+i,1);
+    DB.db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(await hash(tokens[i]),'user-'+i,Math.floor(Date.now()/1000)+3600);
+  }
+  async function req(path,{token=owner,method='GET',body,origin=base}={}){
+    return worker.fetch(new Request(base+path,{method,headers:{Origin:origin,Cookie:'home_session='+token,...(body!==undefined?{'Content-Type':'application/json'}:{})},body:body===undefined?undefined:JSON.stringify(body)}),env);
+  }
+  return {DB,env,req,owner,member,outsider};
+}
+test('validates dates, expense amounts, select options and ignores untrusted fields',()=>{
+  assert.equal(dateValid('2026-02-30'),false);
+  assert.equal(dateValid('2024-02-29'),true);
+  assert.throws(()=>validateItem('expenses',{title:'Test',type:'Gasto',amount:-1,date:'2026-12-01',category:'Otros'}));
+  assert.throws(()=>validateItem('constructor',{}));
+  assert.deepEqual(validateItem('shopping',{title:' Pan ',quantity:'2',role:'owner'}),{title:'Pan',quantity:'2',done:false});
+  const items=[{kind:'expenses',data:{date:'2026-12-01',type:'Gasto',amount:100}},{kind:'expenses',data:{date:'2026-12-02',type:'Ingreso',amount:500}},{kind:'expenses',data:{date:'2026-11-01',type:'Gasto',amount:50}}];
+  assert.deepEqual(balance(items,'2026-12'),{income:500,expense:100});
+});
+test('requires authentication, blocks cross-origin mutation and signs out',async()=>{
+  const {req,owner}=await fixture();
+  assert.equal((await req('/api/homes',{token:'missing'})).status,401);
+  assert.equal((await req('/api/homes',{method:'POST',origin:'https://evil.example',body:{name:'Mal'}})).status,403);
+  assert.equal((await req('/api/session')).status,200);
+  const r=await req('/api/logout',{method:'POST',body:{}});
+  assert.equal(r.status,200);assert.match(r.headers.get('set-cookie'),/Max-Age=0/);
+  assert.equal((await req('/api/homes',{token:owner})).status,401);
+});
+test('household isolation, invitations, roles, shared CRUD and conflicting edits',async()=>{
+  const {req,member,outsider}=await fixture();
+  const create=await req('/api/homes',{method:'POST',body:{name:'Casa'}});assert.equal(create.status,201);
+  const {id}=await create.json(); const path='/api/homes/'+id;
+  assert.equal((await req(path+'/items',{token:outsider})).status,404);
+  const invite=await req(path+'/invites',{method:'POST',body:{}});assert.equal(invite.status,201);
+  const {code}=await invite.json();
+  assert.equal((await req('/api/join',{method:'POST',token:member,body:{code}})).status,200);
+  assert.equal((await req('/api/join',{method:'POST',token:outsider,body:{code}})).status,404);
+  assert.equal((await req(path+'/invites',{method:'POST',token:member,body:{}})).status,403);
+  assert.equal((await req(path,{method:'PATCH',token:member,body:{name:'No'}})).status,403);
+  const item=await req(path+'/items',{method:'POST',token:member,body:{kind:'tasks',data:{title:'Barrer',person:'Familia',date:'2026-12-31',done:false}}});
+  assert.equal(item.status,201);const {id:itemId}=await item.json();
+  const list=await (await req(path+'/items')).json();assert.equal(list[0].data.title,'Barrer');
+  assert.equal((await req(path+'/items/'+itemId,{method:'PATCH',body:{data:{...list[0].data,done:true},version:list[0].updated_at}})).status,200);
+  assert.equal((await req(path+'/items/'+itemId,{method:'PATCH',body:{data:{...list[0].data,done:false},version:list[0].updated_at}})).status,409);
+  assert.equal((await req(path+'/items/'+itemId,{method:'DELETE',token:outsider})).status,404);
+  assert.equal((await req(path+'/members/user-1',{method:'DELETE'})).status,200);
+  assert.equal((await req(path+'/items',{token:member})).status,404);
+  assert.equal((await req(path+'/items/'+itemId,{method:'DELETE'})).status,200);
+  assert.equal((await (await req(path+'/items')).json()).length,0);
+});
+test('AI is opt-in, limited and does not send household records',async()=>{
+  const {req,env}=await fixture();
+  assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}})).status,503);
+  const calls=[];env.AI_ENABLED='true';env.AI={run:async(model,params)=>{calls.push(params);return {response:'Hola.'};}};
+  assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:false}})).status,400);
+  for(let i=0;i<10;i++)assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}})).status,200);
+  assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}})).status,429);
+  assert.equal(calls.length,10);assert.equal(calls[0].messages[1].content,'Hola');
+});
+test('OIDC validates signature, issuer, audience and nonce',async()=>{
+  const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
+  const jwk=await crypto.subtle.exportKey('jwk',pair.publicKey);jwk.kid='test';jwk.alg='RS256';
+  const expected={issuer:'https://accounts.example',clientId:'home',nonce:'nonce'},at=1000;
+  const claims={iss:expected.issuer,aud:expected.clientId,nonce:expected.nonce,sub:'1',iat:900,exp:1200};
+  const enc=o=>Buffer.from(JSON.stringify(o)).toString('base64url');
+  async function make(data){const payload=enc({alg:'RS256',kid:'test'})+'.'+enc(data);const sig=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',pair.privateKey,new TextEncoder().encode(payload));return payload+'.'+Buffer.from(sig).toString('base64url');}
+  const token=await make(claims);
+  assert.equal((await verifyIdToken(token,{keys:[jwk]},expected,at)).sub,'1');
+  for(const invalid of [{aud:'other'},{iss:'wrong'},{nonce:'wrong'},{exp:999}]){
+    await assert.rejects(verifyIdToken(await make({...claims,...invalid}),{keys:[jwk]},expected,at));
+  }
+  await assert.rejects(verifyIdToken(token.replace(/\.[^.]+$/,' .bogus'),{keys:[jwk]},expected,at));
+});
+test('OAuth start has PKCE and nonce, callback rejects mismatched state',async()=>{
+  const {env}=await fixture();
+  const login=await worker.fetch(new Request(base+'/auth/login'),env);
+  assert.equal(login.status,303);const u=new URL(login.headers.get('location'));
+  assert.equal(u.searchParams.get('redirect_uri'),base+'/auth/callback');
+  assert.equal(u.searchParams.get('code_challenge_method'),'S256');
+  assert.ok(u.searchParams.get('nonce'));assert.ok(u.searchParams.get('state'));
+  const cookie=login.headers.get('set-cookie').split(';')[0];
+  const res=await worker.fetch(new Request(base+'/auth/callback?code=test&state=bad',{headers:{Cookie:cookie}}),env);
+  assert.match(res.headers.get('location'),/auth_error=login/);
+});
+test('complete OAuth callback creates hashed local session and consumes state',async t=>{
+  const {env,DB}=await fixture();
+  const start=await worker.fetch(new Request(base+'/auth/login'),env);
+  const params=new URL(start.headers.get('location')).searchParams;
+  const browser=start.headers.get('set-cookie').split(';')[0];
+  const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
+  const jwk=await crypto.subtle.exportKey('jwk',pair.publicKey);jwk.kid='test';
+  const at=Math.floor(Date.now()/1000);
+  const enc=o=>Buffer.from(JSON.stringify(o)).toString('base64url');
+  const payload=enc({alg:'RS256',kid:'test'})+'.'+enc({iss:env.ACCOUNTS_ISSUER,aud:env.ACCOUNTS_CLIENT_ID,sub:'123',nonce:params.get('nonce'),iat:at,exp:at+1000});
+  const sig=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',pair.privateKey,new TextEncoder().encode(payload));
+  const token=payload+'.'+Buffer.from(sig).toString('base64url');
+  t.mock.method(globalThis,'fetch',async(url,options)=>{
+    if(url.endsWith('/oauth/token')){
+      assert.equal(await hash(options.body.get('code_verifier')),params.get('code_challenge'));
+      assert.equal(options.body.get('code'),'real-code');
+      return Response.json({id_token:token,access_token:'provider-access-token',expires_in:500});
+    }
+    if(url.endsWith('/.well-known/jwks.json'))return Response.json({keys:[jwk]});
+    if(url.endsWith('/oauth/userinfo')){
+      assert.equal(options.headers.Authorization,'Bearer provider-access-token');
+      return Response.json({sub:'123',name:'Cris'});
+    }
+    throw Error('Unexpected request');
+  });
+  const url=base+'/auth/callback?code=real-code&state='+params.get('state');
+  const response=await worker.fetch(new Request(url,{headers:{Cookie:browser}}),env);
+  assert.equal(response.headers.get('location'),'/#panel');
+  const value=response.headers.getSetCookie().find(c=>c.startsWith('home_session=')).split(';')[0];
+  const session=await worker.fetch(new Request(base+'/api/session',{headers:{Cookie:value}}),env);
+  assert.equal((await session.json()).user.name,'Cris');
+  assert.equal(DB.db.prepare('SELECT count(*) AS n FROM sessions WHERE token_hash=?').get(value.split('=')[1]).n,0);
+  assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,0);
+  const replay=await worker.fetch(new Request(url,{headers:{Cookie:browser}}),env);
+  assert.match(replay.headers.get('location'),/auth_error=login/);
+});

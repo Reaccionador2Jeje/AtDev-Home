@@ -1,0 +1,209 @@
+import { sections, validateItem } from '../public/model.js';
+
+const encoder=new TextEncoder(), decoder=new TextDecoder();
+const now=()=>Math.floor(Date.now()/1000);
+const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
+const random=()=>b64(crypto.getRandomValues(new Uint8Array(32)));
+const hash=async value=>b64(await crypto.subtle.digest('SHA-256',encoder.encode(value)));
+const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Frame-Options':'DENY'};
+class HTTPError extends Error {constructor(status,message){super(message);this.status=status;}}
+const fail=(status,message)=>{throw new HTTPError(status,message);};
+const json=(value,status=200)=>Response.json(value,{status,headers});
+const redirect=(path,cookies=[])=>{const h=new Headers({...headers,Location:path});for(const c of cookies)h.append('Set-Cookie',c);return new Response(null,{status:303,headers:h});};
+function cookie(req,name){return (req.headers.get('Cookie')||'').split(';').map(s=>s.trim()).find(s=>s.startsWith(name+'='))?.slice(name.length+1)||'';}
+function setCookie(req,name,value,age){return name+'='+value+'; Path=/; HttpOnly; SameSite=Lax; Max-Age='+age+(new URL(req.url).protocol==='https:'?'; Secure':'');}
+const query=(env,sql,...args)=>env.DB.prepare(sql).bind(...args);
+const one=(env,sql,...args)=>query(env,sql,...args).first();
+const all=async(env,sql,...args)=>(await query(env,sql,...args).all()).results;
+const run=(env,sql,...args)=>query(env,sql,...args).run();
+const origin = req => new URL(req.url).origin;
+function configured(req,env) {
+  const local=['localhost','127.0.0.1'].includes(new URL(req.url).hostname);
+  return Boolean(env.ACCOUNTS_ISSUER && env.ACCOUNTS_CLIENT_ID && (env.APP_ORIGIN===origin(req) || (!env.APP_ORIGIN&&local)));
+}
+async function body(req) {
+  if(!req.headers.get('content-type')?.includes('application/json'))fail(415,'Se esperaba JSON.');
+  const reader=req.body?.getReader();if(!reader)fail(400,'Faltan datos.');
+  let total=0, chunks=[];
+  for(;;){const {done,value}=await reader.read();if(done)break;total+=value.length;if(total>20000){await reader.cancel();fail(413,'Datos demasiado largos.');}chunks.push(value);}
+  const bytes=new Uint8Array(total);let offset=0;for(const c of chunks){bytes.set(c,offset);offset+=c.length;}
+  let v;try{v=JSON.parse(decoder.decode(bytes));}catch{fail(400,'JSON no válido.');}
+  if(!v||typeof v!=='object'||Array.isArray(v))fail(400,'Datos no válidos.');return v;
+}
+function homeName(v){if(typeof v!=='string'||!v.trim()||v.trim().length>80)fail(400,'Escribe un nombre de hogar (hasta 80 caracteres).');return v.trim();}
+function requireSameOrigin(req){if(req.headers.get('Origin')!==origin(req))fail(403,'Origen no permitido.');}
+async function session(req,env){
+  const token=cookie(req,'home_session');if(!/^[A-Za-z0-9_-]{43}$/.test(token)||!env.DB)return null;
+  return one(env,'SELECT u.id,u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE token_hash=? AND expires_at>?',await hash(token),now());
+}
+async function membership(env,user,id,owner=false){
+  const row=await one(env,'SELECT role FROM memberships WHERE home_id=? AND user_id=?',id,user.id);
+  if(!row)fail(404,'Hogar no encontrado.');if(owner&&row.role!=='owner')fail(403,'Solo quien administra el hogar puede hacer esto.');
+  return row;
+}
+function issuer(env){const u=new URL(env.ACCOUNTS_ISSUER);if(u.protocol!=='https:'||u.pathname!=='/'||u.search||u.hash)fail(503,'Proveedor de cuentas no configurado.');return u.origin;}
+async function providerJSON(url,options={}){
+  const response=await fetch(url,{...options,redirect:'error',signal:AbortSignal.timeout(15000)});
+  if(!response.ok)throw Error('Accounts unavailable');
+  return response.json();
+}
+export async function verifyIdToken(token,keys,expected,at=now()){
+  if(typeof token!=='string'||token.length>16000)throw Error('Bad ID token');
+  const parts=token.split('.');if(parts.length!==3)throw Error('Bad ID token');
+  const [h,p,sig]=parts;
+  const head=JSON.parse(decoder.decode(from64(h))),claims=JSON.parse(decoder.decode(from64(p)));
+  if(head.alg!=='RS256'||typeof head.kid!=='string')throw Error('Bad token algorithm');
+  const jwk=keys.keys?.find(k=>k.kid===head.kid&&k.kty==='RSA'&&(!k.alg||k.alg==='RS256')&&(!k.use||k.use==='sig'));
+  if(!jwk)throw Error('Unknown key');
+  const key=await crypto.subtle.importKey('jwk',jwk,{name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'},false,['verify']);
+  if(!await crypto.subtle.verify('RSASSA-PKCS1-v1_5',key,from64(sig),encoder.encode(h+'.'+p)))throw Error('Bad signature');
+  const aud=Array.isArray(claims.aud)?claims.aud:[claims.aud];
+  if(claims.iss!==expected.issuer||!aud.includes(expected.clientId)||(aud.length>1&&claims.azp!==expected.clientId)||(claims.azp&&claims.azp!==expected.clientId)||claims.nonce!==expected.nonce||!Number.isFinite(claims.exp)||claims.exp<=at||!Number.isFinite(claims.iat)||claims.iat>at+60||(claims.nbf!==undefined&&(!Number.isFinite(claims.nbf)||claims.nbf>at))||typeof claims.sub!=='string'||!claims.sub||claims.sub.length>200) throw Error('Invalid token claims');
+  if(claims.token_use&&claims.token_use!=='id')throw Error('Wrong token type');
+  return claims;
+}
+async function login(req,env){
+  if(!env.DB||!configured(req,env))return redirect('/?auth_error=configuration#inicio');
+  const state=random(), browser=random(), verifier=random(), nonce=random();
+  await env.DB.batch([query(env,'DELETE FROM oauth_attempts WHERE expires_at<=?',now()),query(env,'DELETE FROM sessions WHERE expires_at<=?',now()),query(env,'INSERT INTO oauth_attempts VALUES(?,?,?,?,?)',await hash(state),await hash(browser),verifier,nonce,now()+600)]);
+  const params=new URLSearchParams({client_id:env.ACCOUNTS_CLIENT_ID,redirect_uri:origin(req)+'/auth/callback',response_type:'code',scope:'openid profile',state,nonce,code_challenge:await hash(verifier),code_challenge_method:'S256'});
+  return redirect(issuer(env)+'/oauth/authorize?'+params,[setCookie(req,'home_oauth',browser,600)]);
+}
+async function callback(req,env){
+  const clear=setCookie(req,'home_oauth','',0);
+  try{
+    if(!configured(req,env)||!env.DB)throw Error('Not configured');
+    const p=new URL(req.url).searchParams,state=p.get('state'),browser=cookie(req,'home_oauth');
+    if(!state||!browser||!p.get('code')||p.has('error')||state.length>150||browser.length>150)throw Error('Invalid OAuth callback');
+    const attempt=await one(env,'DELETE FROM oauth_attempts WHERE state_hash=? AND browser_hash=? AND expires_at>? RETURNING verifier,nonce',await hash(state),await hash(browser),now());
+    if(!attempt)throw Error('Expired callback');
+    const provider=issuer(env);
+    const tokens=await providerJSON(provider+'/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'authorization_code',client_id:env.ACCOUNTS_CLIENT_ID,redirect_uri:origin(req)+'/auth/callback',code:p.get('code'),code_verifier:attempt.verifier})});
+    const keys=await providerJSON(provider+'/.well-known/jwks.json');
+    const claims=await verifyIdToken(tokens.id_token,keys,{issuer:provider,clientId:env.ACCOUNTS_CLIENT_ID,nonce:attempt.nonce});
+    const info=await providerJSON(provider+'/oauth/userinfo',{headers:{Authorization:'Bearer '+tokens.access_token}});
+    if(info.sub!==claims.sub)throw Error('Mismatched subject');
+    const userId=provider+'|'+claims.sub,name=String(info.name||'Mi cuenta').slice(0,80),token=random();
+    // Short-lived local session, no token/refresh token stored; log in again after expiry.
+    const ttl=Math.min(3600,Math.floor(Number(tokens.expires_in)));
+    if(!Number.isFinite(ttl)||ttl<1)throw Error('Invalid expiry');
+    const old=cookie(req,'home_session');
+    const statements=[query(env,'INSERT INTO users VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',userId,name,now()),query(env,'INSERT INTO sessions VALUES(?,?,?)',await hash(token),userId,now()+ttl)];
+    if(old)statements.push(query(env,'DELETE FROM sessions WHERE token_hash=?',await hash(old)));
+    await env.DB.batch(statements);
+    return redirect('/#panel',[clear,setCookie(req,'home_session',token,ttl)]);
+  }catch{return redirect('/?auth_error=login#inicio',[clear]);}
+}
+async function homes(env,user){
+  return all(env,'SELECT h.id,h.name,m.role FROM homes h JOIN memberships m ON h.id=m.home_id WHERE m.user_id=? ORDER BY h.created_at',user.id);
+}
+async function ai(req,env,user){
+  if(env.AI_ENABLED!=='true'||!env.AI)fail(503,'El asistente de IA aún no está habilitado.');
+  const {prompt,consent}=await body(req);
+  if(consent!==true||typeof prompt!=='string'||!prompt.trim()||prompt.length>2000)fail(400,'Escribe una pregunta de hasta 2.000 caracteres y acepta enviarla al servicio de IA.');
+  const day=new Date().toISOString().slice(0,10);
+  // Both counters are atomic; denied requests may consume a personal slot, never extra inference.
+  const personal=await one(env,'INSERT INTO ai_usage VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET count=count+1 WHERE count<10 RETURNING count',user.id,day);
+  if(!personal)fail(429,'Alcanzaste el límite diario de preguntas.');
+  const global=await one(env,'INSERT INTO ai_global VALUES(?,1) ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count<50 RETURNING count',day);
+  if(!global)fail(429,'El asistente alcanzó su límite diario. Intenta mañana.');
+  try{
+    const result=await env.AI.run(env.AI_MODEL||'@cf/meta/llama-3.1-8b-instruct',{messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores, sin pedir datos privados. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No afirmes controlar dispositivos ni realizar cambios. No des consejos médicos, legales, financieros personalizados ni instrucciones peligrosas. Ante urgencias recomienda ayuda de un adulto o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:512});
+    if(typeof result?.response!=='string'||!result.response.trim())throw Error('Empty AI reply');
+    return json({answer:result.response});
+  }catch{fail(503,'El asistente no pudo responder. Inténtalo más tarde.');}
+}
+async function api(req,env,path){
+  const method=req.method;
+  if(path==='/api/health'&&method==='GET')return json({ok:true,version:'0.1.0',accountsConfigured:configured(req,env),databaseBound:!!env.DB});
+  if(!['GET','POST','PATCH','DELETE'].includes(method))fail(405,'Método no permitido.');
+  if(method!=='GET')requireSameOrigin(req);
+  if(path==='/api/session'&&method==='GET'){
+    const user=await session(req,env);
+    return json({user,accountsConfigured:configured(req,env)&&!!env.DB,aiEnabled:env.AI_ENABLED==='true'&&!!env.AI,homes:user?await homes(env,user):[]});
+  }
+  if(path==='/api/logout'&&method==='POST'){
+    const token=cookie(req,'home_session');if(token&&env.DB)await run(env,'DELETE FROM sessions WHERE token_hash=?',await hash(token));
+    return new Response(JSON.stringify({ok:true}),{headers:{...headers,'Content-Type':'application/json','Set-Cookie':setCookie(req,'home_session','',0)}});
+  }
+  const user=await session(req,env);if(!user)fail(401,'Inicia sesión con AtDev Accounts.');
+  if(path==='/api/assistant'&&method==='POST')return ai(req,env,user);
+  if(path==='/api/homes'&&method==='GET')return json(await homes(env,user));
+  if(path==='/api/homes'&&method==='POST'){
+    const {name}=await body(req),id=crypto.randomUUID();
+    if((await homes(env,user)).length>=10)fail(409,'Límite de hogares alcanzado.');
+    await env.DB.batch([query(env,'INSERT INTO homes VALUES(?,?,?)',id,homeName(name),now()),query(env,'INSERT INTO memberships VALUES(?,?,?,?)',id,user.id,'owner',now())]);return json({id},201);
+  }
+  if(path==='/api/join'&&method==='POST'){
+    const {code}=await body(req);
+    if(typeof code!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(code.trim()))fail(400,'Código de invitación no válido.');
+    if((await homes(env,user)).length>=10)fail(409,'Límite de hogares alcanzado.');
+    const digest=await hash(code.trim());
+    const result=await env.DB.batch([
+      query(env,'INSERT OR IGNORE INTO memberships SELECT home_id,?,?,? FROM invites WHERE hash=? AND used_at IS NULL AND expires_at>? AND (SELECT COUNT(*) FROM memberships WHERE home_id=invites.home_id)<30',user.id,'member',now(),digest,now()),
+      query(env,'UPDATE invites SET used_at=? WHERE hash=? AND used_at IS NULL AND expires_at>? AND EXISTS(SELECT 1 FROM memberships WHERE home_id=invites.home_id AND user_id=?)',now(),digest,now(),user.id)
+    ]);
+    if(!result[1].meta.changes)fail(404,'Invitación no válida, vencida o sin cupo.');
+    return json({ok:true});
+  }
+  const match=path.match(/^\/api\/homes\/([a-f0-9-]{36})(?:\/(items|members|invites)(?:\/([^/]+))?)?$/);
+  if(!match)fail(404,'No encontrado.');
+  const [,home,resource,item]=match;
+  await membership(env,user,home);
+  if(!resource&&method==='PATCH'){
+    await membership(env,user,home,true);const {name}=await body(req);
+    await run(env,'UPDATE homes SET name=? WHERE id=?',homeName(name),home);return json({ok:true});
+  }
+  if(resource==='members'&&!item&&method==='GET'){
+    return json(await all(env,'SELECT u.id,u.name,m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.home_id=? ORDER BY m.joined_at',home));
+  }
+  if(resource==='members'&&item&&method==='DELETE'){
+    await membership(env,user,home,true);
+    const id=decodeURIComponent(item);
+    await run(env,'DELETE FROM memberships WHERE home_id=? AND user_id=? AND role=\'member\'',home,id);return json({ok:true});
+  }
+  if(resource==='invites'&&!item&&method==='POST'){
+    await membership(env,user,home,true);
+    const active=await one(env,'SELECT COUNT(*) AS n FROM invites WHERE home_id=? AND used_at IS NULL AND expires_at>?',home,now());
+    if(active.n>=10)fail(429,'Hay demasiadas invitaciones activas. Espera a que se usen o venzan.');
+    const code=random();await run(env,'INSERT INTO invites(hash,home_id,expires_at) VALUES(?,?,?)',await hash(code),home,now()+86400);return json({code,expiresIn:86400},201);
+  }
+  if(resource==='items'&&!item&&method==='GET'){
+    const items=await all(env,'SELECT id,kind,data,created_at,updated_at FROM items WHERE home_id=? ORDER BY updated_at DESC LIMIT 2000',home);
+    return json(items.map(i=>({...i,data:JSON.parse(i.data)})));
+  }
+  if(resource==='items'&&!item&&method==='POST'){
+    const {kind,data}=await body(req);
+    let valid;try{valid=validateItem(kind,data);}catch(e){fail(400,e.message);}
+    const id=crypto.randomUUID();
+    const cap=await one(env,'SELECT COUNT(*) AS n FROM items WHERE home_id=?',home);if(cap.n>=2000)fail(409,'Límite de 2.000 registros del hogar alcanzado.');
+    await run(env,'INSERT INTO items VALUES(?,?,?,?,?,?,?)',id,home,kind,JSON.stringify(valid),now(),now(),user.id);return json({id},201);
+  }
+  if(resource==='items'&&item&&method==='PATCH'){
+    const row=await one(env,'SELECT kind,updated_at FROM items WHERE id=? AND home_id=?',item,home);if(!row)fail(404,'Registro no encontrado.');
+    const {data,version}=await body(req);let valid;
+    try{valid=validateItem(row.kind,data);}catch(e){fail(400,e.message);}
+    if(version!==row.updated_at)fail(409,'Otra persona modificó este registro. Actualiza e intenta nuevamente.');
+    const result=await run(env,'UPDATE items SET data=?,updated_at=? WHERE id=? AND home_id=? AND updated_at=?',JSON.stringify(valid),Math.max(now(),row.updated_at+1),item,home,version);
+    if(!result.meta.changes)fail(409,'El registro cambió. Actualiza e intenta nuevamente.');return json({ok:true});
+  }
+  if(resource==='items'&&item&&method==='DELETE'){
+    const r=await run(env,'DELETE FROM items WHERE id=? AND home_id=?',item,home);if(!r.meta.changes)fail(404,'Registro no encontrado.');return json({ok:true});
+  }
+  fail(404,'No encontrado.');
+}
+export default {async fetch(req,env){
+  const path=new URL(req.url).pathname;
+  try{
+    if(path==='/auth/login'&&req.method==='GET')return await login(req,env);
+    if(path==='/auth/callback'&&req.method==='GET')return await callback(req,env);
+    if(path.startsWith('/api/'))return await api(req,env,path);
+    if(path.startsWith('/auth/'))return json({error:'No encontrado.'},404);
+    return env.ASSETS.fetch(req);
+  }catch(e){
+    if(e instanceof HTTPError)return json({error:e.message},e.status);
+    console.error(JSON.stringify({event:'home_request_failed',name:e?.name||'Error'}));
+    return json({error:'El servicio no está disponible en este momento.'},503);
+  }
+}};
