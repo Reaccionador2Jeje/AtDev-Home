@@ -1,7 +1,7 @@
-import { sections, validateItem, validatePrivate } from '../public/model.js';
+import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.2.1';
+const VERSION='0.3.0';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -107,7 +107,7 @@ async function ai(req,env,user){
   // Both counters are atomic; denied requests may consume a personal slot, never extra inference.
   const personal=await one(env,'INSERT INTO ai_usage VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET count=count+1 WHERE count<10 RETURNING count',user.id,day);
   if(!personal)fail(429,'Alcanzaste el límite diario de preguntas.');
-  const global=await one(env,'INSERT INTO ai_global VALUES(?,1) ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count<50 RETURNING count',day);
+  const global=await one(env,'INSERT INTO ai_global VALUES(?,1) ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count<30 RETURNING count',day);
   if(!global)fail(429,'El asistente alcanzó su límite diario. Intenta mañana.');
   try{
     const result=await env.AI.run(env.AI_MODEL||'@cf/meta/llama-3.1-8b-instruct',{messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores, sin pedir datos privados. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No afirmes controlar dispositivos ni realizar cambios. No des consejos médicos, legales, financieros personalizados ni instrucciones peligrosas. Ante urgencias recomienda ayuda de un adulto o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:512});
@@ -122,33 +122,34 @@ async function privateKey(env){
     return await crypto.subtle.importKey('raw',bytes,{name:'AES-GCM'},false,['encrypt','decrypt']);
   }catch{fail(503,'El almacenamiento privado aún no está configurado.');}
 }
-async function privateProfile(req,env,user,home){
+async function privateProfile(req,env,user,home,scan=false){
+  const table=scan?'home_scan':'home_private', validate=scan?validateScan:validatePrivate;
   await membership(env,user,home,true);
   const method=req.method;
   if(method==='DELETE'){
-    await run(env,'DELETE FROM home_private WHERE home_id=?',home);return json({ok:true});
+    await run(env,`DELETE FROM ${table} WHERE home_id=?`,home);return json({ok:true});
   }
-  const key=await privateKey(env),aad=encoder.encode('atdev-home-private-v1:'+home);
-  const row=await one(env,'SELECT ciphertext,updated_at FROM home_private WHERE home_id=?',home);
+  const key=await privateKey(env),aad=encoder.encode((scan?'atdev-home-scan-v1:':'atdev-home-private-v1:')+home);
+  const row=await one(env,`SELECT ciphertext,updated_at FROM ${table} WHERE home_id=?`,home);
   if(method==='GET'){
     if(!row)return json({profile:null,version:null});
     try{
       const [nonce,cipher,extra]=row.ciphertext.split('.');
       if(extra!==undefined)throw Error('bad record');
       const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:from64(nonce),additionalData:aad},key,from64(cipher));
-      return json({profile:validatePrivate(JSON.parse(decoder.decode(plain))),version:row.updated_at});
+      return json({profile:validate(JSON.parse(decoder.decode(plain))),version:row.updated_at});
     }catch{fail(503,'No se pudo descifrar la ficha privada.');}
   }
   if(method==='PATCH'){
     const {profile,version}=await body(req);
-    let valid;try{valid=validatePrivate(profile);}catch(e){fail(400,e.message);}
+    let valid;try{valid=validate(profile);}catch(e){fail(400,e.message);}
     if(version!==(row?.updated_at??null))fail(409,'La ficha cambió. Vuelve a cargar los datos.');
     const iv=crypto.getRandomValues(new Uint8Array(12));
     const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},key,encoder.encode(JSON.stringify(valid)));
     const sealed=b64(iv)+'.'+b64(cipher),stamp=Math.max(now(),(row?.updated_at??0)+1);
     let result;
-    if(row)result=await run(env,'UPDATE home_private SET ciphertext=?,updated_at=? WHERE home_id=? AND updated_at=?',sealed,stamp,home,version);
-    else result=await run(env,'INSERT OR IGNORE INTO home_private VALUES(?,?,?)',home,sealed,stamp);
+    if(row)result=await run(env,`UPDATE ${table} SET ciphertext=?,updated_at=? WHERE home_id=? AND updated_at=?`,sealed,stamp,home,version);
+    else result=await run(env,`INSERT OR IGNORE INTO ${table} VALUES(?,?,?)`,home,sealed,stamp);
     if(!result.meta.changes)fail(409,'La ficha cambió. Vuelve a cargar los datos.');
     return json({ok:true,version:stamp});
   }
@@ -156,7 +157,7 @@ async function privateProfile(req,env,user,home){
 }
 async function api(req,env,path){
   const method=req.method;
-  if(path==='/api/health'&&method==='GET')return json({ok:true,version:VERSION,accountsConfigured:configured(req,env),databaseBound:!!env.DB,privateProfileConfigured:typeof env.HOME_PRIVATE_KEY==='string'&&env.HOME_PRIVATE_KEY.length===43});
+  if(path==='/api/health'&&method==='GET')return json({ok:true,version:VERSION,accountsConfigured:configured(req,env),databaseBound:!!env.DB,aiEnabled:env.AI_ENABLED==='true'&&!!env.AI,privateProfileConfigured:typeof env.HOME_PRIVATE_KEY==='string'&&env.HOME_PRIVATE_KEY.length===43});
   if(!['GET','POST','PATCH','DELETE'].includes(method))fail(405,'Método no permitido.');
   if(method!=='GET')requireSameOrigin(req);
   if(path==='/api/session'&&method==='GET'){
@@ -187,11 +188,11 @@ async function api(req,env,path){
     if(!result[1].meta.changes)fail(404,'Invitación no válida, vencida o sin cupo.');
     return json({ok:true});
   }
-  const match=path.match(/^\/api\/homes\/([a-f0-9-]{36})(?:\/(items|members|invites|private)(?:\/([^/]+))?)?$/);
+  const match=path.match(/^\/api\/homes\/([a-f0-9-]{36})(?:\/(items|members|invites|private|scan)(?:\/([^/]+))?)?$/);
   if(!match)fail(404,'No encontrado.');
   const [,home,resource,item]=match;
   await membership(env,user,home);
-  if(resource==='private'&&!item)return privateProfile(req,env,user,home);
+  if((resource==='private'||resource==='scan')&&!item)return privateProfile(req,env,user,home,resource==='scan');
   if(!resource&&method==='PATCH'){
     await membership(env,user,home,true);const {name}=await body(req);
     await run(env,'UPDATE homes SET name=? WHERE id=?',homeName(name),home);return json({ok:true});

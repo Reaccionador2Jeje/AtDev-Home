@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
 import worker,{verifyIdToken} from '../src/worker.js';
-import {validateItem,balance,dateValid,validatePrivate,routerURL,privateGateway} from '../public/model.js';
+import {validateItem,balance,dateValid,validatePrivate,routerURL,privateGateway,validateScan} from '../public/model.js';
 const base='https://home.example.test';
 const hash=async s=>Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))).toString('base64url');
 const id=()=>crypto.randomUUID();
@@ -11,6 +11,7 @@ function database(){
   const db=new DatabaseSync(':memory:');
   db.exec(readFileSync(new URL('../migrations/0001_home.sql',import.meta.url),'utf8'));
   db.exec(readFileSync(new URL('../migrations/0002_private_home.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('../migrations/0003_home_scan.sql',import.meta.url),'utf8'));
   function prepare(sql){
     return {bind(...args){
       const statement=db.prepare(sql);
@@ -172,4 +173,33 @@ test('private profile ciphertext, owner-only access, separate from shared record
   assert.equal((await req(privatePath,{method:'DELETE',token:member})).status,403);
   assert.equal((await req(privatePath,{method:'DELETE'})).status,200);
   assert.equal((await (await req(privatePath)).json()).profile,null);
+});
+const sampleScan=()=>({schema:1,mode:'refresh',network:'192.168.1.0/24',gateway:'192.168.1.1',local:'192.168.1.20',observedAt:Math.floor(Date.now()/1000),devices:[{ip:'192.168.1.1',state:'REACHABLE'},{ip:'192.168.1.20',state:'LOCAL'},{ip:'192.168.1.30',state:'STALE',mac:'excluded'}]});
+test('scan accepts only local private observations and strips unneeded metadata',()=>{
+  const scan=sampleScan();assert.equal(validateScan(scan).devices.length,3);
+  assert.equal(validateScan(scan).devices[2].mac,undefined);
+  for(const patch of [{gateway:'8.8.8.8'},{network:'192.168.0.0/16'},{network:'192.168.1.3/24'},{devices:[...scan.devices,{ip:'192.168.2.1',state:'STALE'}]},{devices:[...scan.devices,scan.devices[0]]},{devices:[...scan.devices,{ip:'192.168.1.32',state:'FAILED'}]}]){
+    assert.throws(()=>validateScan({...scan,...patch}));
+  }
+});
+test('device scan is independently encrypted, owner-only, versioned and deletable',async()=>{
+  const {req,DB,member,outsider,env}=await fixture();
+  const {id}=await (await req('/api/homes',{method:'POST',body:{name:'Casa'}})).json();
+  const base='/api/homes/'+id,path=base+'/scan';
+  const {code}=await (await req(base+'/invites',{method:'POST',body:{}})).json();
+  await req('/api/join',{method:'POST',token:member,body:{code}});
+  assert.equal((await req(path,{token:member})).status,403);
+  assert.equal((await req(path,{token:outsider})).status,404);
+  assert.equal((await req(path,{method:'PATCH',token:member,body:{profile:sampleScan(),version:null}})).status,403);
+  assert.equal((await req(path,{method:'PATCH',body:{profile:sampleScan(),version:null}})).status,200);
+  assert.ok(!DB.db.prepare('SELECT ciphertext FROM home_scan WHERE home_id=?').get(id).ciphertext.includes('192.168.1.'));
+  const read=await (await req(path)).json();assert.equal(read.profile.devices.length,3);
+  assert.equal((await req(path,{method:'PATCH',body:{profile:sampleScan(),version:null}})).status,409);
+  assert.equal((await (await req(base+'/private')).json()).profile,null);
+  assert.deepEqual(await (await req(base+'/items',{token:member})).json(),[]);
+  env.AI_ENABLED='true';env.AI={run:async(_model,data)=>{assert.ok(!JSON.stringify(data).includes('192.168.1.'));return {response:'Hola'};}};
+  assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}})).status,200);
+  assert.equal((await req(path,{method:'DELETE',token:member})).status,403);
+  assert.equal((await req(path,{method:'DELETE'})).status,200);
+  assert.equal((await (await req(path)).json()).profile,null);
 });

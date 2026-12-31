@@ -2,12 +2,12 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.2.1
+## Versión 0.3.0
 
-Corrige el formulario de familia y el formulario del asistente; incluye regresiones de interfaz autenticada.
+Activa el asistente y añade detección opcional de la red local. Conserva las correcciones de los formularios de familia y del asistente.
 
 - Dirección opcional del hogar y ficha privada de red, exclusivos del administrador. Datos cifrados con AES-256-GCM y clave de servidor. No se almacenan contraseñas del router ni se envían datos a IA.
-- Portal local del router mediante una IP privada IPv4 introducida manualmente, estimación básica de conexión y registro manual de mediciones. No escanea ni cambia el router.
+- Portal local del router mediante una IP privada IPv4 introducida manualmente, estimación básica de conexión y registro manual de mediciones. El detector opcional lee vecinos locales y puede actualizar la lista con autorización. No cambia el router.
 - Inicio y vista general, calendario mensual, tareas y lista de compras.
 - Registro de ingresos/gastos (CLP), saldo mensual, despensa con vencimientos, recetas, menú por fecha y notas.
 - Inventario manual de dispositivos y habitaciones (no control domótico).
@@ -36,7 +36,7 @@ El Worker sirve tanto el sitio como la API, con el mismo origen. No requiere VPS
 4. En una instalación diferente, ajusta `APP_ORIGIN` a la URL HTTPS exacta de Home, sin barra final, y conserva `ACCOUNTS_ISSUER` si usas el servidor Render de AtDev Accounts.
 5. Registra el cliente OIDC si creas otra instancia (ver abajo), configura un secreto de 32 bytes en formato base64url sin padding con `npx wrangler secret put HOME_PRIVATE_KEY` y conserva el mismo secreto en siguientes despliegues. La pérdida de la clave impide descifrar fichas existentes. En producción oficial ya está configurado. Ejecuta `npm run db:remote` y `npm run deploy`.
 6. Abre `/api/health` y comprueba acceso, creación de dos hogares, aislamiento, invitación, cierre de sesión y expiración.
-7. Solo cuando revises los términos, cuotas y costes de Workers AI, cambia `AI_ENABLED` a `"true"` y redespliega. Tiene límite inicial de 10 preguntas por usuario y 50 globales por día UTC; no es garantía de gratuidad. Revisa y ajusta estos valores conforme al presupuesto. Puedes retirar la sección `[ai]` si no usarás IA.
+7. Revisa los términos, cuotas y costes de Workers AI. La instancia oficial tiene `AI_ENABLED=true`; puedes desactivarlo y redesplegar. Tiene límite inicial de 10 preguntas por usuario y 30 globales por día UTC; no es garantía de gratuidad. Revisa y ajusta estos valores conforme al presupuesto. Puedes retirar la sección `[ai]` si no usarás IA.
 
 ### Registrar AtDev Accounts
 
@@ -80,3 +80,25 @@ Las pruebas usan SQLite de Node como sustituto local de la interfaz D1 y cubren 
 - `wrangler.toml`: configuración del despliegue.
 
 Licencia MIT (ver LICENSE).
+
+## 0.3.0 — Detección local y asistente
+
+El administrador del hogar puede descargar el detector opcional para Linux desde
+Dirección y red del hogar. Ejecutar `python3 atdev-home-local.py` sin sudo abre
+una página en localhost. El detector lee la tabla de vecinos IPv4 del sistema;
+con autorización explícita puede actualizarla con un ping por IP de la red privada
+directamente conectada (/24 o menor), usando una interfaz física. Requiere
+Python 3, iproute2 y, para la actualización, ping. No captura tráfico, MAC ni
+credenciales, no controla el router y no conecta a Internet. Su informe JSON se
+importa explícitamente en Home. El informe se cifra con la clave privada del servidor y un contexto
+autenticado propio del hogar, en una tabla separada de la ficha de dirección.
+Solo el administrador accede o elimina dicho informe. La lista es una observación,
+no la tabla DHCP oficial ni una garantía de presencia en tiempo real.
+
+Para TP-Link, abrir la interfaz local desde la IP detectada o guardada para
+consultar la lista oficial, según modelo. No se automatizan credenciales.
+
+Workers AI está habilitado mediante `AI_ENABLED=true` y el binding AI, con
+un máximo de 10 consultas/día por cuenta y 30/día en Home, compartiendo la
+cuota de Cloudflare con el resto de proyectos de la cuenta. No se cambia de plan.
+El asistente recibe únicamente el texto explícito de la consulta con consentimiento.

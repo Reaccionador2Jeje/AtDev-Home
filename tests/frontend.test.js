@@ -35,6 +35,8 @@ test('authenticated family forms create, rename and join households; AI form ren
     if(path==='/api/homes'&&method==='GET')return Response.json(homes);
     if(path==='/api/homes'&&method==='POST'){homes=[{...home,name:data.name}];return Response.json({id:home.id},{status:201});}
     if(path==='/api/homes/home-1/members')return Response.json([{id:owner.id,name:owner.name,role:'owner'}]);
+    if(path==='/api/homes/home-1/private')return Response.json({profile:null,version:null});
+    if(path==='/api/homes/home-1/scan')return Response.json({profile:{schema:1,mode:'passive',network:'192.168.1.0/24',gateway:'192.168.1.1',local:'192.168.1.20',observedAt:Math.floor(Date.now()/1000),devices:[{ip:'192.168.1.20',state:'LOCAL'}]},version:1});
     if(path==='/api/homes/home-1/items')return Response.json([]);
     if(path==='/api/homes/home-1'&&method==='PATCH'){homes=[{...homes[0],name:data.name}];return Response.json({ok:true});}
     if(path==='/api/join'&&method==='POST')return Response.json({ok:true});
@@ -64,6 +66,11 @@ test('authenticated family forms create, rename and join households; AI form ren
     assert.equal(ask.elements.namedItem('prompt').attrs.required,'');
     assert.equal(ask.elements.namedItem('consent').attrs.required,'');
     assert.ok(!view.textContent.includes('required is not defined'));
+    globalThis.location.hash='#network';events.hashchange();
+    const scan=await until(()=>findForm('Importar lista'),'device import');
+    assert.equal(scan.elements.namedItem('scan').attrs.required,'');
+    assert.ok(view.textContent.includes('192.168.1.20'));
+    assert.ok(view.textContent.includes('Descargar detector para Linux'));
   }finally{
     for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}
   }

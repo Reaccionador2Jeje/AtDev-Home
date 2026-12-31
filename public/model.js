@@ -107,3 +107,32 @@ export function routerURL(profile){
   if(!privateGateway(profile?.gateway))return null;
   return (profile.protocol==='http'?'http':'https')+'://'+profile.gateway+'/';
 }
+
+// Imported reports contain only private IPv4 addresses and neighbor states.
+// They are observations, not an authoritative list of router clients.
+export function validateScan(input){
+  const invalid=()=>{throw Error('Informe de red no válido. Usa el detector local de AtDev Home.');};
+  if(!input||typeof input!=='object'||input.schema!==1||!['passive','refresh'].includes(input.mode))invalid();
+  const number=ip=>ip.split('.').reduce((n,o)=>n*256+Number(o),0);
+  const [base,prefix,...rest]=typeof input.network==='string'?input.network.split('/'):[];
+  const bits=Number(prefix);
+  if(rest.length||!privateGateway(base)||!Number.isInteger(bits)||String(bits)!==prefix||bits<8||bits>30)invalid();
+  const size=2**(32-bits),start=number(base);
+  const end=start+size-1;
+  const last=[24,16,8,0].map(s=>(end>>>s)&255).join('.');
+  if(start%size||!privateGateway(last)||base.split('.')[0]!==last.split('.')[0])invalid();
+  if(input.mode==='refresh'&&bits<24)invalid();
+  const inside=ip=>privateGateway(ip)&&number(ip)>start&&number(ip)<end;
+  if(!inside(input.gateway)||!inside(input.local)||input.gateway===input.local)invalid();
+  if(!Number.isSafeInteger(input.observedAt)||input.observedAt<946684800||input.observedAt>Math.floor(Date.now()/1000)+600)invalid();
+  if(!Array.isArray(input.devices)||input.devices.length>254)invalid();
+  const seen=new Set(),devices=[];
+  const states=['REACHABLE','STALE','DELAY','PROBE','PERMANENT','NOARP','LOCAL'];
+  for(const row of input.devices){
+    if(!row||!inside(row.ip)||seen.has(row.ip)||!states.includes(row.state)||(row.state==='LOCAL')!==(row.ip===input.local))invalid();
+    seen.add(row.ip);devices.push({ip:row.ip,state:row.state});
+  }
+  if(!seen.has(input.local))invalid();
+  devices.sort((a,b)=>number(a.ip)-number(b.ip));
+  return {schema:1,mode:input.mode,network:input.network,gateway:input.gateway,local:input.local,observedAt:input.observedAt,devices};
+}
