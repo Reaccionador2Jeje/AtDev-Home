@@ -2,7 +2,9 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.2.0
+## Versión 0.2.1
+
+Corrige el formulario de familia y el formulario del asistente; incluye regresiones de interfaz autenticada.
 
 - Dirección opcional del hogar y ficha privada de red, exclusivos del administrador. Datos cifrados con AES-256-GCM y clave de servidor. No se almacenan contraseñas del router ni se envían datos a IA.
 - Portal local del router mediante una IP privada IPv4 introducida manualmente, estimación básica de conexión y registro manual de mediciones. No escanea ni cambia el router.

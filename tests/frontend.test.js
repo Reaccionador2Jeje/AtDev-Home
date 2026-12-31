@@ -1,0 +1,70 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+
+// A tiny DOM fixture executes the real browser module without a real login.
+class FakeNode {
+  constructor(tag='',text=''){this.tagName=tag.toUpperCase();this.text=text;this.children=[];this.attrs={};this.events={};this.value='';this.classList={toggle(){}};}
+  append(...nodes){this.children.push(...nodes);}
+  replaceChildren(...nodes){this.children=nodes;}
+  setAttribute(k,v){this.attrs[k]=v;}
+  getAttribute(k){return this.attrs[k]??null;}
+  removeAttribute(k){delete this.attrs[k];}
+  addEventListener(k,v){this.events[k]=v;}
+  get textContent(){return this.text+this.children.map(n=>n.textContent??String(n)).join('');}
+  all(test){return [...(test(this)?[this]:[]),...this.children.flatMap(c=>c instanceof FakeNode?c.all(test):[])];}
+  get elements(){return {namedItem:n=>this.all(x=>x.attrs.name===n)[0]};}
+}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function until(predicate,description){for(let i=0;i<100;i++){const v=predicate();if(v)return v;await sleep(5);}assert.fail('Not rendered: '+description);}
+test('authenticated family forms create, rename and join households; AI form renders required fields',async()=>{
+  const nodes=Object.fromEntries(['#view','#notices','#account','#tools'].map(id=>[id,new FakeNode('div')]));
+  const events={};
+  const original={document:globalThis.document,Node:globalThis.Node,window:globalThis.window,location:globalThis.location,fetch:globalThis.fetch};
+  let homes=[],requests=[];
+  const owner={id:'test-user',name:'Usuario de prueba'};
+  const home={id:'home-1',name:'Casa de prueba',role:'owner'};
+  globalThis.Node=FakeNode;
+  globalThis.document={querySelector:s=>nodes[s],querySelectorAll:()=>[],createElement:t=>new FakeNode(t),createTextNode:t=>new FakeNode('',t)};
+  globalThis.window={addEventListener:(k,v)=>{events[k]=v;}};
+  globalThis.location={hash:'#family',search:'',pathname:'/'};
+  globalThis.fetch=async(path,opt={})=>{
+    const method=opt.method||'GET';
+    const data=opt.body?JSON.parse(opt.body):null;
+    requests.push({path,method,data});
+    if(path==='/api/session')return Response.json({user:owner,accountsConfigured:true,aiEnabled:true,homes});
+    if(path==='/api/homes'&&method==='GET')return Response.json(homes);
+    if(path==='/api/homes'&&method==='POST'){homes=[{...home,name:data.name}];return Response.json({id:home.id},{status:201});}
+    if(path==='/api/homes/home-1/members')return Response.json([{id:owner.id,name:owner.name,role:'owner'}]);
+    if(path==='/api/homes/home-1/items')return Response.json([]);
+    if(path==='/api/homes/home-1'&&method==='PATCH'){homes=[{...homes[0],name:data.name}];return Response.json({ok:true});}
+    if(path==='/api/join'&&method==='POST')return Response.json({ok:true});
+    if(path==='/api/assistant'&&method==='POST')return Response.json({answer:'Respuesta de prueba'});
+    throw Error('Unexpected request '+method+' '+path);
+  };
+  const view=nodes['#view'];
+  const findForm=label=>view.all(n=>n.tagName==='FORM'&&n.textContent.includes(label))[0];
+  const submit=(form,value)=>{form.elements.namedItem('value').value=value;form.events.submit({preventDefault(){},currentTarget:form});};
+  try{
+    await import('../public/app.js?frontend-regression');
+    const create=await until(()=>findForm('Crear hogar'),'create household');
+    assert.equal(create.elements.namedItem('value').attrs.required,'');
+    submit(create,'Casa de prueba');
+    const rename=await until(()=>findForm('Renombrar'),'rename household');
+    assert.ok(view.textContent.includes('Miembros de Casa de prueba'));
+    assert.equal(rename.elements.namedItem('value').attrs.required,'');
+    submit(rename,'Casa renombrada');
+    await until(()=>view.textContent.includes('Miembros de Casa renombrada'),'renamed household');
+    const join=findForm('Unirme');
+    assert.equal(join.elements.namedItem('value').attrs.required,'');
+    submit(join,'codigo-de-prueba');
+    await until(()=>requests.some(r=>r.path==='/api/join'&&r.data.code==='codigo-de-prueba'),'join request');
+    await until(()=>nodes['#notices'].textContent.includes('Cambios guardados.'),'join completed');
+    globalThis.location.hash='#assistant';events.hashchange();
+    const ask=await until(()=>view.all(n=>n.tagName==='FORM'&&n.textContent.includes('Enviar pregunta'))[0],'assistant form');
+    assert.equal(ask.elements.namedItem('prompt').attrs.required,'');
+    assert.equal(ask.elements.namedItem('consent').attrs.required,'');
+    assert.ok(!view.textContent.includes('required is not defined'));
+  }finally{
+    for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}
+  }
+});
