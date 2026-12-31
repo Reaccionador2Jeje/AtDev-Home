@@ -60,3 +60,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed' }
           $after = (Get-FileHash public/downloads/atdev-home-windows.cmd).Hash
           if ($before -ne $after) { throw 'Launcher mismatch' }
+  php-local:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, openssl
+          coverage: none
+      - run: find php -name '*.php' -print0 | xargs -0 -n1 php -l
+      - run: php php/tests/store.php
+      - run: python3 -B php/tests/http_smoke.py

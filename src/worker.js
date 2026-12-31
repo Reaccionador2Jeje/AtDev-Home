@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.3.1';
+const VERSION='0.4.0';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));

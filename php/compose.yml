@@ -1,0 +1,15 @@
+services:
+  home-php:
+    build:
+      context: ..
+      dockerfile: php/Dockerfile
+    ports:
+      - "127.0.0.1:8780:80"
+    environment:
+      HOME_PHP_ORIGIN: "${HOME_PHP_ORIGIN:-http://127.0.0.1:8780}"
+      HOME_PHP_SETUP_TOKEN: "${HOME_PHP_SETUP_TOKEN:?Set a long random setup token in php/.env}"
+    volumes:
+      - home-data:/data
+    restart: unless-stopped
+volumes:
+  home-data:

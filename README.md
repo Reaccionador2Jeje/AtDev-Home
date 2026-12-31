@@ -2,9 +2,9 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.3.1
+## Versión 0.4.0
 
-Incluye detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
+Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
 - Dirección opcional del hogar y ficha privada de red, exclusivos del administrador. Datos cifrados con AES-256-GCM y clave de servidor. No se almacenan contraseñas del router ni se envían datos a IA.
 - Portal local del router mediante una IP privada IPv4 introducida manualmente, estimación básica de conexión y registro manual de mediciones. El detector opcional lee vecinos locales y puede actualizar la lista con autorización. No cambia el router.
@@ -120,3 +120,7 @@ con `python3 tools/build-windows-detector.py`. El comando de autoprueba
 `powershell -NoProfile -File tools/windows-detector.ps1 -SelfTest` no genera
 tráfico de red. Si una política o protección de Windows bloquea el archivo,
 consulta al administrador del equipo en vez de desactivar la protección.
+
+## 0.4.0 — Edición híbrida PHP
+
+La [edición PHP](php/README.md) cuenta con una interfaz renderizada en servidor, almacenamiento SQLite local cifrado, nueve módulos, importación y exportación y detección importada. Conserva el despliegue Cloudflare tal como está: Accounts, D1 y Workers AI continúan siendo los servicios en línea. El almacenamiento PHP es independiente y no se sincroniza automáticamente.

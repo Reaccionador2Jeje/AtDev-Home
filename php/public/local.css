@@ -1,0 +1,6 @@
+.local-details{white-space:pre-wrap;overflow-wrap:anywhere}
+.form>label{display:flex;flex-direction:column;gap:.4rem}
+.form>label.check-label{flex-direction:row;align-items:center}
+aside .form{padding:0;border:none;background:transparent;margin-top:1rem}
+#content .form{max-width:760px}
+#content .form button{align-self:flex-start}
