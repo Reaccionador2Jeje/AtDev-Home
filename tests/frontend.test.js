@@ -71,6 +71,7 @@ test('authenticated family forms create, rename and join households; AI form ren
     assert.equal(scan.elements.namedItem('scan').attrs.required,'');
     assert.ok(view.textContent.includes('192.168.1.20'));
     assert.ok(view.textContent.includes('Descargar detector para Linux'));
+    assert.ok(view.textContent.includes('Descargar detector para Windows'));
   }finally{
     for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}
   }

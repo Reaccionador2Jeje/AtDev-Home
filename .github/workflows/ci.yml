@@ -39,3 +39,24 @@ jobs:
             desktop.png
             mobile.png
           if-no-files-found: ignore
+  windows-detector:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Windows PowerShell detector without network traffic
+        shell: powershell
+        run: |
+          $json = & ./tools/windows-detector.ps1 -SelfTest
+          $report = $json | ConvertFrom-Json
+          if ($report.schema -ne 1 -or $report.devices.Count -ne 2) { throw 'Invalid detector output' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify launcher matches source
+        shell: powershell
+        run: |
+          $before = (Get-FileHash public/downloads/atdev-home-windows.cmd).Hash
+          python tools/build-windows-detector.py
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed' }
+          $after = (Get-FileHash public/downloads/atdev-home-windows.cmd).Hash
+          if ($before -ne $after) { throw 'Launcher mismatch' }

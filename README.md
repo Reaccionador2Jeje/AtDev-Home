@@ -2,9 +2,9 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.3.0
+## Versión 0.3.1
 
-Activa el asistente y añade detección opcional de la red local. Conserva las correcciones de los formularios de familia y del asistente.
+Incluye detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
 - Dirección opcional del hogar y ficha privada de red, exclusivos del administrador. Datos cifrados con AES-256-GCM y clave de servidor. No se almacenan contraseñas del router ni se envían datos a IA.
 - Portal local del router mediante una IP privada IPv4 introducida manualmente, estimación básica de conexión y registro manual de mediciones. El detector opcional lee vecinos locales y puede actualizar la lista con autorización. No cambia el router.
@@ -102,3 +102,21 @@ Workers AI está habilitado mediante `AI_ENABLED=true` y el binding AI, con
 un máximo de 10 consultas/día por cuenta y 30/día en Home, compartiendo la
 cuota de Cloudflare con el resto de proyectos de la cuenta. No se cambia de plan.
 El asistente recibe únicamente el texto explícito de la consulta con consentimiento.
+
+
+## 0.3.1 — Windows
+
+En Windows 10 y 11, descarga `public/downloads/atdev-home-windows.cmd` desde
+Dirección y red del hogar y ábrelo con doble clic. Utiliza Windows PowerShell 5.1
+y Windows Forms integrados en el sistema, no Python ni permisos de administrador.
+Elige lectura pasiva o actualización explícitamente autorizada; guarda el JSON
+con el selector de archivos e impórtalo en Home. Solo inspecciona la interfaz
+física conectada a una red privada IPv4; rechaza ambigüedad entre interfaces,
+rutas superpuestas o redes mayores de /24 en el modo de búsqueda. No cambia la
+configuración de PowerShell, el firewall ni el router.
+
+El código revisable está en `tools/windows-detector.ps1`. Regenera el lanzador
+con `python3 tools/build-windows-detector.py`. El comando de autoprueba
+`powershell -NoProfile -File tools/windows-detector.ps1 -SelfTest` no genera
+tráfico de red. Si una política o protección de Windows bloquea el archivo,
+consulta al administrador del equipo en vez de desactivar la protección.
