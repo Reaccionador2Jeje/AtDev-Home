@@ -1,0 +1,40 @@
+name = "atdev-home"
+main = "src/worker.js"
+compatibility_date = "2026-12-30"
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*", "/auth/*"]
+
+[vars]
+ACCOUNTS_ISSUER = "https://atdev-accounts.cristopheriguaran-7.workers.dev"
+ACCOUNTS_CLIENT_ID = "atdev-home"
+# Production origin; override for an independently registered development instance.
+APP_ORIGIN = "https://atdev-home.cristopheriguaran-7.workers.dev"
+AI_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct"
+AI_ENABLED = "true"
+AI_GUEST_ENABLED = "true"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "atdev-home"
+# Official atdev-home D1 database. Use another UUID for independent deployments.
+database_id = "8fab3509-34fe-4daa-9456-3565c2d42225"
+migrations_dir = "migrations"
+
+[[services]]
+binding = "ACCOUNTS"
+service = "atdev-accounts"
+
+[ai]
+binding = "AI"
+
+[observability]
+enabled = true
+[observability.logs]
+enabled = true
+invocation_logs = false
+redact_query_string = true
+[observability.traces]
+enabled = false

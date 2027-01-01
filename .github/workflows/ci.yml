@@ -1,0 +1,74 @@
+name: AtDev Home CI
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm run check
+      - run: npm test
+      - run: python3 -B tests/test_local.py
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm install --no-save --package-lock=false playwright
+      - run: npx playwright install --with-deps chromium
+      - run: |
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory public &
+          SERVER=$!
+          trap 'kill "$SERVER" || true' EXIT
+          for i in $(seq 1 20); do curl -fsS http://127.0.0.1:8765 >/dev/null && break; sleep 1; done
+          node tests/browser-smoke.cjs
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: home-browser-screenshots
+          path: |
+            desktop.png
+            mobile.png
+          if-no-files-found: ignore
+  windows-detector:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test Windows PowerShell detector without network traffic
+        shell: powershell
+        run: |
+          $json = & ./tools/windows-detector.ps1 -SelfTest
+          $report = $json | ConvertFrom-Json
+          if ($report.schema -ne 1 -or $report.devices.Count -ne 2) { throw 'Invalid detector output' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify launcher matches source
+        shell: powershell
+        run: |
+          $before = (Get-FileHash public/downloads/atdev-home-windows.cmd).Hash
+          python tools/build-windows-detector.py
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher build failed' }
+          $after = (Get-FileHash public/downloads/atdev-home-windows.cmd).Hash
+          if ($before -ne $after) { throw 'Launcher mismatch' }
+  php-local:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: pdo_sqlite, openssl
+          coverage: none
+      - run: find php -name '*.php' -print0 | xargs -0 -n1 php -l
+      - run: php php/tests/store.php
+      - run: python3 -B php/tests/http_smoke.py
