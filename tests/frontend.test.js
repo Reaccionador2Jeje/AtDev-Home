@@ -157,3 +157,37 @@ test('family invite activation accepts name and matching PIN without routing to 
     assert.ok(!nodes['#tools'].textContent.includes('Dirección y red del hogar'));
   }finally{for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
 });
+
+test('administrator sees transfer button for Accounts members, confirms, and refreshes permissions',async()=>{
+  const nodes=Object.fromEntries(['#view','#notices','#account','#tools'].map(id=>[id,new FakeNode('div')]));
+  const original={document:globalThis.document,Node:globalThis.Node,window:globalThis.window,location:globalThis.location,fetch:globalThis.fetch,confirm:globalThis.confirm};
+  const owner={id:'owner',name:'Cris',kind:'account'},home={id:'home-1',name:'Casa',role:'owner'};
+  let transfers=0,accept=false;
+  globalThis.Node=FakeNode;
+  globalThis.document={querySelector:s=>nodes[s],querySelectorAll:()=>[],createElement:t=>new FakeNode(t),createTextNode:t=>new FakeNode('',t)};
+  globalThis.window={addEventListener(){}};
+  globalThis.location={hash:'#family',search:'',pathname:'/',origin:'https://home.example.test'};
+  globalThis.confirm=text=>{assert.match(text,/Mamá/);assert.match(text,/ficha privada/);return accept;};
+  globalThis.fetch=async(path,opt={})=>{
+    if(path==='/api/session')return Response.json({user:owner,accountsConfigured:true,homes:[home]});
+    if(path==='/api/homes')return Response.json([home]);
+    if(path==='/api/homes/home-1/items')return Response.json([]);
+    if(path==='/api/homes/home-1/members')return Response.json([{id:owner.id,name:owner.name,role:home.role},{id:'mother',name:'Mamá',role:home.role==='owner'?'member':'owner'},{id:'family:pin',name:'Perfil PIN',role:'member'}]);
+    if(path==='/api/homes/home-1/family-access')return Response.json([{id:'pin',name:'Perfil PIN',state:'active'}]);
+    if(path==='/api/homes/home-1/members/mother'&&opt.method==='PATCH'){
+      assert.deepEqual(JSON.parse(opt.body),{action:'transfer-admin',confirm:true});
+      transfers++;home.role='member';return Response.json({ok:true});
+    }
+    throw Error('Unexpected request '+path);
+  };
+  try{
+    await import('../public/app.js?transfer-regression');
+    const view=nodes['#view'],buttons=()=>view.all(n=>n.tagName==='BUTTON'&&n.textContent==='Hacer administrador');
+    const transfer=await until(()=>buttons()[0],'transfer member');
+    assert.equal(buttons().length,1);
+    transfer.events.click();assert.equal(transfers,0);
+    accept=true;transfer.events.click();
+    await until(()=>nodes['#notices'].textContent.includes('Mamá ahora administra este hogar.'),'transfer completed');
+    assert.equal(transfers,1);assert.equal(buttons().length,0);assert.ok(!view.textContent.includes('Generar enlace familiar'));
+  }finally{for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
+});

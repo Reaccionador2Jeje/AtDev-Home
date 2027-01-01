@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.6.1';
+const VERSION='0.6.2';
 const OFFICIAL_ACCOUNTS='https://atdev-accounts.cristopheriguaran-7.workers.dev';
 const OAUTH_TTL=1800;
 const validOAuthRandom=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{43}$/.test(v);
@@ -265,7 +265,7 @@ async function privateProfile(req,env,user,home,scan=false){
   await membership(env,user,home,true);
   const method=req.method;
   if(method==='DELETE'){
-    await run(env,`DELETE FROM ${table} WHERE home_id=?`,home);return json({ok:true});
+    await run(env,`DELETE FROM ${table} WHERE home_id=? AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,home,home,user.id);await membership(env,user,home,true);return json({ok:true});
   }
   const key=await privateKey(env),aad=encoder.encode((scan?'atdev-home-scan-v1:':'atdev-home-private-v1:')+home);
   const row=await one(env,`SELECT ciphertext,updated_at FROM ${table} WHERE home_id=?`,home);
@@ -286,9 +286,9 @@ async function privateProfile(req,env,user,home,scan=false){
     const cipher=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},key,encoder.encode(JSON.stringify(valid)));
     const sealed=b64(iv)+'.'+b64(cipher),stamp=Math.max(now(),(row?.updated_at??0)+1);
     let result;
-    if(row)result=await run(env,`UPDATE ${table} SET ciphertext=?,updated_at=? WHERE home_id=? AND updated_at=?`,sealed,stamp,home,version);
-    else result=await run(env,`INSERT OR IGNORE INTO ${table} VALUES(?,?,?)`,home,sealed,stamp);
-    if(!result.meta.changes)fail(409,'La ficha cambió. Vuelve a cargar los datos.');
+    if(row)result=await run(env,`UPDATE ${table} SET ciphertext=?,updated_at=? WHERE home_id=? AND updated_at=? AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,sealed,stamp,home,version,home,user.id);
+    else result=await run(env,`INSERT OR IGNORE INTO ${table} SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,home,sealed,stamp,home,user.id);
+    if(!result.meta.changes){await membership(env,user,home,true);fail(409,'La ficha cambió. Vuelve a cargar los datos.');}
     return json({ok:true,version:stamp});
   }
   fail(405,'Método no permitido.');
@@ -371,12 +371,12 @@ async function familyEntry(req,env,path,user){
   }
   fail(404,'No encontrado.');
 }
-async function revokeFamily(env,home,id){
+async function revokeFamily(env,home,id,owner){
   const stamp=now(),userId='family:'+id;
   const result=await env.DB.batch([
-    query(env,'UPDATE family_access SET revoked_at=? WHERE id=? AND home_id=? AND revoked_at IS NULL',stamp,id,home),
-    query(env,`DELETE FROM sessions WHERE user_id=? AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND revoked_at IS NOT NULL)`,userId,id,home),
-    query(env,`DELETE FROM memberships WHERE user_id=? AND home_id=? AND role='member' AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND revoked_at IS NOT NULL)`,userId,home,id,home)
+    query(env,'UPDATE family_access SET revoked_at=? WHERE id=? AND home_id=? AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role=\'owner\')',stamp,id,home,home,owner),
+    query(env,`DELETE FROM sessions WHERE user_id=? AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND revoked_at IS NOT NULL) AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,userId,id,home,home,owner),
+    query(env,`DELETE FROM memberships WHERE user_id=? AND home_id=? AND role='member' AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND revoked_at IS NOT NULL) AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,userId,home,id,home,home,owner)
   ]);
   return result[0].meta.changes;
 }
@@ -394,12 +394,12 @@ async function familyAdmin(req,env,user,home,item){
     const id=crypto.randomUUID(),code=random(),digest=await hash(code);
     const result=await run(env,`INSERT INTO family_access(id,home_id,token_hash,expires_at,created_at)
       SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM family_access WHERE home_id=? AND revoked_at IS NULL AND pin_hash IS NULL AND expires_at>?)<10
-      AND (SELECT COUNT(*) FROM memberships WHERE home_id=?)<30`,id,home,digest,stamp+FAMILY_INVITE_TTL,stamp,home,stamp,home);
+      AND (SELECT COUNT(*) FROM memberships WHERE home_id=?)<30 AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,id,home,digest,stamp+FAMILY_INVITE_TTL,stamp,home,stamp,home,home,user.id);
     if(!result.meta.changes)fail(429,'Hay demasiadas invitaciones pendientes o el hogar está lleno.');
     return json({id,code,expiresIn:FAMILY_INVITE_TTL},201);
   }
   if(item&&/^[a-f0-9-]{36}$/.test(item)&&method==='DELETE'){
-    if(!await revokeFamily(env,home,item))fail(404,'Acceso no encontrado.');
+    if(!await revokeFamily(env,home,item,user.id))fail(404,'Acceso no encontrado.');
     return json({ok:true});
   }
   if(item&&/^[a-f0-9-]{36}$/.test(item)&&method==='PATCH'){
@@ -408,7 +408,7 @@ async function familyAdmin(req,env,user,home,item){
     // Reset only an existing member, preserving their id, authorship and family records.
     const result=await env.DB.batch([
       query(env,`UPDATE family_access SET token_hash=?,expires_at=?,pin_hash=NULL,salt=NULL,attempts=0,window_until=0
-        WHERE id=? AND home_id=? AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM memberships WHERE user_id=? AND home_id=? AND role='member')`,digest,stamp+FAMILY_INVITE_TTL,item,home,userId,home),
+        WHERE id=? AND home_id=? AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM memberships WHERE user_id=? AND home_id=? AND role='member') AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,digest,stamp+FAMILY_INVITE_TTL,item,home,userId,home,home,user.id),
       query(env,`DELETE FROM sessions WHERE user_id=? AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND token_hash=?)`,userId,item,home,digest)
     ]);
     if(!result[0].meta.changes)fail(404,'Perfil familiar no encontrado.');
@@ -461,22 +461,43 @@ async function api(req,env,path){
   if((resource==='private'||resource==='scan')&&!item)return privateProfile(req,env,user,home,resource==='scan');
   if(!resource&&method==='PATCH'){
     await membership(env,user,home,true);const {name}=await body(req);
-    await run(env,'UPDATE homes SET name=? WHERE id=?',homeName(name),home);return json({ok:true});
+    const changed=await run(env,`UPDATE homes SET name=? WHERE id=? AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,homeName(name),home,home,user.id);if(!changed.meta.changes)await membership(env,user,home,true);return json({ok:true});
   }
   if(resource==='members'&&!item&&method==='GET'){
     return json(await all(env,'SELECT u.id,u.name,m.role FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.home_id=? ORDER BY m.joined_at',home));
   }
+  if(resource==='members'&&item&&method==='PATCH'){
+    await membership(env,user,home,true);
+    if(user.kind!=='account')fail(403,'Se necesita una cuenta de AtDev Accounts para transferir la administración.');
+    const target=decodeURIComponent(item),{action,confirm}=await body(req);
+    if(action!=='transfer-admin'||confirm!==true)fail(400,'Confirma el cambio de administrador.');
+    if(!target||target.length>500||target===user.id||target.startsWith('family:'))fail(400,'Elige otro miembro que use AtDev Accounts.');
+    // One atomic statement with a materialized snapshot. Both memberships must
+    // still match; simultaneous requests cannot leave a home without an owner
+    // or give it two owners. A PIN profile can never become administrator.
+    const result=await run(env,`WITH eligible AS MATERIALIZED (
+      SELECT 1 WHERE
+        EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')
+        AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='member')
+        AND (SELECT COUNT(*) FROM memberships WHERE home_id=? AND role='owner')=1
+    )
+    UPDATE memberships SET role=CASE WHEN user_id=? THEN 'owner' ELSE 'member' END
+    WHERE home_id=? AND user_id IN (?,?) AND EXISTS(SELECT 1 FROM eligible)`,
+      home,user.id,home,target,home,target,home,user.id,target);
+    if(result.meta.changes!==2)fail(409,'El miembro o la administración cambiaron. Actualiza la página e inténtalo de nuevo.');
+    return json({ok:true,administrator:target});
+  }
   if(resource==='members'&&item&&method==='DELETE'){
     await membership(env,user,home,true);
     const id=decodeURIComponent(item);
-    if(id.startsWith('family:')){if(!await revokeFamily(env,home,id.slice(7)))fail(404,'Acceso no encontrado.');return json({ok:true});}
-    await run(env,'DELETE FROM memberships WHERE home_id=? AND user_id=? AND role=\'member\'',home,id);return json({ok:true});
+    if(id.startsWith('family:')){if(!await revokeFamily(env,home,id.slice(7),user.id))fail(404,'Acceso no encontrado.');return json({ok:true});}
+    await run(env,`DELETE FROM memberships WHERE home_id=? AND user_id=? AND role='member' AND EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,home,id,home,user.id);await membership(env,user,home,true);return json({ok:true});
   }
   if(resource==='invites'&&!item&&method==='POST'){
     await membership(env,user,home,true);
     const active=await one(env,'SELECT COUNT(*) AS n FROM invites WHERE home_id=? AND used_at IS NULL AND expires_at>?',home,now());
     if(active.n>=10)fail(429,'Hay demasiadas invitaciones activas. Espera a que se usen o venzan.');
-    const code=random();await run(env,'INSERT INTO invites(hash,home_id,expires_at) VALUES(?,?,?)',await hash(code),home,now()+86400);return json({code,expiresIn:86400},201);
+    const code=random();const result=await run(env,`INSERT INTO invites(hash,home_id,expires_at) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM memberships WHERE home_id=? AND user_id=? AND role='owner')`,await hash(code),home,now()+86400,home,user.id);if(!result.meta.changes)fail(403,'Ya no administras este hogar.');return json({code,expiresIn:86400},201);
   }
   if(resource==='items'&&!item&&method==='GET'){
     const items=await all(env,'SELECT id,kind,data,created_at,updated_at FROM items WHERE home_id=? ORDER BY updated_at DESC LIMIT 2000',home);

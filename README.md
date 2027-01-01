@@ -2,7 +2,7 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.6.1
+## Versión 0.6.2
 
 Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
@@ -144,6 +144,10 @@ Prepara tareas y compras iniciales, repite compras anteriores, genera un menú d
 ## 0.5.1 — AtDev Accounts en Workers
 
 Home redirige al proveedor OIDC oficial https://atdev-accounts.cristopheriguaran-7.workers.dev. Ambos runtimes de Accounts comparten la misma identidad de firma RSA y base de cuentas; únicamente el nuevo emisor oficial puede reutilizar un identificador local existente del emisor anterior con el mismo subject, después de verificar firma, audiencia, nonce y UserInfo. Así se conservan hogares, miembros y sesiones locales sin copiar datos o duplicar cuentas. No se cambia el registro de otros clientes OAuth.
+
+## 0.6.2 — Transferencia de administración
+
+En Mi familia, el administrador puede pulsar Hacer administrador junto al nombre de un miembro con AtDev Accounts. El cambio requiere confirmación, es atómico y conserva los registros y perfiles. La persona anterior pasa a ser miembro sin acceso a la ficha privada. Los perfiles con PIN no pueden recibir el cargo.
 
 ## 0.6.1 — Reparación del acceso OAuth
 

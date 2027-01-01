@@ -378,3 +378,38 @@ test('OAuth distinguishes missing cookies, provider rejection and legacy attempt
   assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,0);
   assert.ok(!result.headers.getSetCookie().some(c=>c.startsWith('home_session=')));
 });
+test('administrator transfer is confirmed, member-only, atomic and preserves shared records and private ownership',async()=>{
+  const {env,req,DB,member,outsider}=await fixture();
+  const home=(await (await req('/api/homes',{method:'POST',body:{name:'Casa'}})).json()).id;
+  const path='/api/homes/'+home;
+  const invite=async token=>{const {code}=await (await req(path+'/invites',{method:'POST',body:{}})).json();assert.equal((await req('/api/join',{token,method:'POST',body:{code}})).status,200);};
+  await invite(member);
+  const profile={street:'Dirección ficticia',gateway:'192.168.1.1'};
+  assert.equal((await req(path+'/private',{method:'PATCH',body:{profile,version:null}})).status,200);
+  assert.equal((await req(path+'/items',{method:'POST',body:{kind:'shopping',data:{title:'Pan',quantity:'1'}}})).status,201);
+  const target=path+'/members/user-1',other=path+'/members/user-2',body={action:'transfer-admin',confirm:true};
+  assert.equal((await req(target,{method:'PATCH',body:{action:'transfer-admin'}})).status,400);
+  assert.equal((await req(target,{method:'PATCH',origin:'https://evil.example',body})).status,403);
+  assert.equal((await req(target,{method:'PATCH',token:member,body})).status,403);
+  assert.equal((await req(target,{method:'PATCH',token:outsider,body})).status,404);
+  assert.equal((await req(other,{method:'PATCH',body})).status,409);
+  const family=(await (await req(path+'/family-access',{method:'POST',body:{}})).json()).id;
+  assert.equal((await req(path+'/members/'+encodeURIComponent('family:'+family),{method:'PATCH',body})).status,400);
+  assert.equal((await req(path+'/members/user-0',{method:'PATCH',body})).status,400);
+  await invite(outsider);
+  // Competing requests from the previous administrator must not both succeed.
+  const race=await Promise.all([req(target,{method:'PATCH',body}),req(other,{method:'PATCH',body})]);
+  assert.equal(race.filter(r=>r.status===200).length,1);
+  const winner=race[0].status===200?member:outsider;
+  assert.equal(DB.db.prepare("SELECT count(*) AS n FROM memberships WHERE home_id=? AND role='owner'").get(home).n,1);
+  assert.equal((await (await req('/api/session')).json()).homes[0].role,'member');
+  assert.equal((await (await req('/api/session',{token:winner})).json()).homes[0].role,'owner');
+  assert.equal((await req(path+'/private')).status,403);
+  const read=await (await req(path+'/private',{token:winner})).json();
+  assert.equal(read.profile.street,profile.street);
+  assert.equal((await (await req(path+'/items')).json()).length,1);
+  assert.equal((await req(path+'/invites',{method:'POST',body:{}})).status,403);
+  assert.equal((await req(path+'/family-access',{method:'GET',token:winner})).status,200);
+  assert.equal((await req(path+'/members/user-0',{method:'PATCH',token:winner,body})).status,200);
+  assert.equal((await (await req('/api/session')).json()).homes[0].role,'owner');
+});
