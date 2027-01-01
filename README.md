@@ -2,7 +2,7 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.6.0
+## Versión 0.6.1
 
 Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
@@ -144,6 +144,13 @@ Prepara tareas y compras iniciales, repite compras anteriores, genera un menú d
 ## 0.5.1 — AtDev Accounts en Workers
 
 Home redirige al proveedor OIDC oficial https://atdev-accounts.cristopheriguaran-7.workers.dev. Ambos runtimes de Accounts comparten la misma identidad de firma RSA y base de cuentas; únicamente el nuevo emisor oficial puede reutilizar un identificador local existente del emisor anterior con el mismo subject, después de verificar firma, audiencia, nonce y UserInfo. Así se conservan hogares, miembros y sesiones locales sin copiar datos o duplicar cuentas. No se cambia el registro de otros clientes OAuth.
+
+## 0.6.1 — Reparación del acceso OAuth
+
+- Conexión interna entre Home y Accounts mediante Service Binding de Workers.
+- Cookies independientes por intento, hasta 30 minutos para completar el acceso.
+- Diagnósticos de OAuth sin registrar credenciales, códigos, tokens, ni datos personales.
+- Se conservan PKCE, state, nonce, firma OIDC y hogares existentes.
 
 ## 0.6.0 — Perfiles familiares con PIN
 

@@ -23,6 +23,10 @@ database_name = "atdev-home"
 database_id = "8fab3509-34fe-4daa-9456-3565c2d42225"
 migrations_dir = "migrations"
 
+[[services]]
+binding = "ACCOUNTS"
+service = "atdev-accounts"
+
 [ai]
 binding = "AI"
 

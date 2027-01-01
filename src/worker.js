@@ -1,7 +1,11 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.6.0';
+const VERSION='0.6.1';
+const OFFICIAL_ACCOUNTS='https://atdev-accounts.cristopheriguaran-7.workers.dev';
+const OAUTH_TTL=1800;
+const validOAuthRandom=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{43}$/.test(v);
+const oauthCookieName=state=>'home_oauth_'+state.slice(0,18);
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -49,10 +53,22 @@ async function membership(env,user,id,owner=false){
   return row;
 }
 function issuer(env){const u=new URL(env.ACCOUNTS_ISSUER);if(u.protocol!=='https:'||u.pathname!=='/'||u.search||u.hash)fail(503,'Proveedor de cuentas no configurado.');return u.origin;}
-async function providerJSON(url,options={}){
-  const response=await fetch(url,{...options,redirect:'error',signal:AbortSignal.timeout(15000)});
-  if(!response.ok)throw Error('Accounts unavailable');
-  return response.json();
+class OAuthProviderError extends Error {
+  constructor(code,status=0){super('Accounts request failed');this.code=code;this.status=status;}
+}
+async function providerJSON(env,provider,path,options={}){
+  const url=provider+path,init={...options,redirect:'error',signal:AbortSignal.timeout(15000)};
+  let response;
+  try{
+    response=provider===OFFICIAL_ACCOUNTS&&typeof env.ACCOUNTS?.fetch==='function'
+      ?await env.ACCOUNTS.fetch(url,init):await fetch(url,init);
+  }catch{throw new OAuthProviderError('network');}
+  if(!response.ok){
+    let code='http';
+    try{const payload=await response.json();if(['invalid_grant','invalid_client','invalid_request','unauthorized_client','unsupported_grant_type','invalid_token','access_denied','server_error','temporarily_unavailable'].includes(payload.error))code=payload.error;}catch{}
+    throw new OAuthProviderError(code,response.status);
+  }
+  try{return await response.json();}catch{throw new OAuthProviderError('invalid_response',response.status);}
 }
 export async function verifyIdToken(token,keys,expected,at=now()){
   if(typeof token!=='string'||token.length>16000)throw Error('Bad ID token');
@@ -73,46 +89,71 @@ async function login(req,env){
   const next=new URL(req.url).searchParams.get('next')==='assistant'?'assistant':'panel';
   if(!env.DB||!configured(req,env))return redirect('/?auth_error=configuration#'+(next==='assistant'?next:'inicio'));
   const state=random(), browser=random(), verifier=random(), nonce=random();
-  await env.DB.batch([query(env,'DELETE FROM oauth_attempts WHERE expires_at<=?',now()),query(env,'DELETE FROM sessions WHERE expires_at<=?',now()),query(env,'INSERT INTO oauth_attempts VALUES(?,?,?,?,?)',await hash(state),await hash(browser),verifier,nonce,now()+600)]);
+  await env.DB.batch([query(env,'DELETE FROM oauth_attempts WHERE expires_at<=?',now()),query(env,'DELETE FROM sessions WHERE expires_at<=?',now()),query(env,'INSERT INTO oauth_attempts VALUES(?,?,?,?,?)',await hash(state),await hash(browser),verifier,nonce,now()+OAUTH_TTL)]);
   const params=new URLSearchParams({client_id:env.ACCOUNTS_CLIENT_ID,redirect_uri:origin(req)+'/auth/callback',response_type:'code',scope:'openid profile',state,nonce,code_challenge:await hash(verifier),code_challenge_method:'S256'});
-  return redirect(issuer(env)+'/oauth/authorize?'+params,[setCookie(req,'home_oauth',browser,600),setCookie(req,'home_oauth_next',next,600)]);
+  return redirect(issuer(env)+'/oauth/authorize?'+params,[setCookie(req,oauthCookieName(state),browser+'.'+next,OAUTH_TTL)]);
 }
 // Accounts moved from Render to its own Worker with the same persisted
 // PostgreSQL users and RSA signing key. Only this exact verified issuer may
 // reuse an existing legacy subject; all other providers remain isolated.
 export async function accountUserId(env,provider,sub){
   const current=provider+'|'+sub;
-  if(provider==='https://atdev-accounts.cristopheriguaran-7.workers.dev'){
+  if(provider===OFFICIAL_ACCOUNTS){
     const legacy='https://atdev-accounts.onrender.com|'+sub;
     if(await one(env,'SELECT id FROM users WHERE id=?',legacy))return legacy;
   }
   return current;
 }
 async function callback(req,env){
-  const clear=[setCookie(req,'home_oauth','',0),setCookie(req,'home_oauth_next','',0)];
-  const next=cookie(req,'home_oauth_next')==='assistant'?'assistant':'panel';
+  const p=new URL(req.url).searchParams,state=p.get('state'),code=p.get('code');
+  const name=validOAuthRandom(state)?oauthCookieName(state):null;
+  const specific=name?cookie(req,name):'';
+  // Preserve compatibility with attempts started by the previous release.
+  const [browser,returnTo]=specific?specific.split('.'):[cookie(req,'home_oauth'),cookie(req,'home_oauth_next')];
+  const next=returnTo==='assistant'?'assistant':'panel';
+  const clear=name?[setCookie(req,name,'',0)]:[];
+  if(name&&!specific&&browser)clear.push(setCookie(req,'home_oauth','',0),setCookie(req,'home_oauth_next','',0));
+  let stage='configuration';
   try{
     if(!configured(req,env)||!env.DB)throw Error('Not configured');
-    const p=new URL(req.url).searchParams,state=p.get('state'),browser=cookie(req,'home_oauth');
-    if(!state||!browser||!p.get('code')||p.has('error')||state.length>150||browser.length>150)throw Error('Invalid OAuth callback');
+    stage='response';
+    if(!validOAuthRandom(state))throw Error('Invalid OAuth state');
+    stage='browser';
+    if(!validOAuthRandom(browser))throw Error('Missing browser cookie');
+    stage='expired';
     const attempt=await one(env,'DELETE FROM oauth_attempts WHERE state_hash=? AND browser_hash=? AND expires_at>? RETURNING verifier,nonce',await hash(state),await hash(browser),now());
     if(!attempt)throw Error('Expired callback');
+    stage=p.get('error')==='access_denied'?'denied':'response';
+    if(p.has('error')||!code||code.length>2048)throw Error('Invalid OAuth response');
     const provider=issuer(env);
-    const tokens=await providerJSON(provider+'/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'authorization_code',client_id:env.ACCOUNTS_CLIENT_ID,redirect_uri:origin(req)+'/auth/callback',code:p.get('code'),code_verifier:attempt.verifier})});
-    const keys=await providerJSON(provider+'/.well-known/jwks.json');
+    stage='token';
+    const tokens=await providerJSON(env,provider,'/oauth/token',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({grant_type:'authorization_code',client_id:env.ACCOUNTS_CLIENT_ID,redirect_uri:origin(req)+'/auth/callback',code,code_verifier:attempt.verifier})});
+    if(typeof tokens?.access_token!=='string'||!tokens.access_token||typeof tokens.id_token!=='string')throw Error('Invalid tokens');
+    stage='jwks';
+    const keys=await providerJSON(env,provider,'/.well-known/jwks.json');
+    stage='identity';
     const claims=await verifyIdToken(tokens.id_token,keys,{issuer:provider,clientId:env.ACCOUNTS_CLIENT_ID,nonce:attempt.nonce});
-    const info=await providerJSON(provider+'/oauth/userinfo',{headers:{Authorization:'Bearer '+tokens.access_token}});
+    stage='userinfo';
+    const info=await providerJSON(env,provider,'/oauth/userinfo',{headers:{Authorization:'Bearer '+tokens.access_token}});
     if(info.sub!==claims.sub)throw Error('Mismatched subject');
-    const userId=await accountUserId(env,provider,claims.sub),name=String(info.name||'Mi cuenta').slice(0,80),token=random();
+    stage='session';
+    const userId=await accountUserId(env,provider,claims.sub),displayName=String(info.name||'Mi cuenta').slice(0,80),token=random();
     // Short-lived local session, no token/refresh token stored; log in again after expiry.
     const ttl=Math.min(3600,Math.floor(Number(tokens.expires_in)));
     if(!Number.isFinite(ttl)||ttl<1)throw Error('Invalid expiry');
     const old=cookie(req,'home_session');
-    const statements=[query(env,'INSERT INTO users VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',userId,name,now()),query(env,'INSERT INTO sessions VALUES(?,?,?)',await hash(token),userId,now()+ttl)];
+    const statements=[query(env,'INSERT INTO users VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',userId,displayName,now()),query(env,'INSERT INTO sessions VALUES(?,?,?)',await hash(token),userId,now()+ttl)];
     if(old)statements.push(query(env,'DELETE FROM sessions WHERE token_hash=?',await hash(old)));
     await env.DB.batch(statements);
     return redirect('/#'+next,[...clear,setCookie(req,'home_session',token,ttl)]);
-  }catch{return redirect('/?auth_error=login#'+(next==='assistant'?next:'inicio'),clear);}
+  }catch(error){
+    const providerError=error instanceof OAuthProviderError?error:null;
+    // Log stable diagnostic labels only; never log codes, state, tokens, cookies,
+    // personal data, URLs or exception messages.
+    const diagnostic=stage==='token'&&providerError?.code==='invalid_grant'?'token_invalid_grant':stage;
+    console.error(JSON.stringify({event:'home_oauth_failed',stage:diagnostic,status:providerError?.status||0,code:providerError?.code||'local'}));
+    return redirect('/?auth_error='+diagnostic+'#'+(next==='assistant'?next:'inicio'),clear);
+  }
 }
 async function homes(env,user){
   return all(env,'SELECT h.id,h.name,m.role FROM homes h JOIN memberships m ON h.id=m.home_id WHERE m.user_id=? ORDER BY h.created_at',user.id);

@@ -106,7 +106,7 @@ test('OAuth start has PKCE and nonce, callback rejects mismatched state',async()
   assert.ok(u.searchParams.get('nonce'));assert.ok(u.searchParams.get('state'));
   const cookie=login.headers.get('set-cookie').split(';')[0];
   const res=await worker.fetch(new Request(base+'/auth/callback?code=test&state=bad',{headers:{Cookie:cookie}}),env);
-  assert.match(res.headers.get('location'),/auth_error=login/);
+  assert.match(res.headers.get('location'),/auth_error=response/);
 });
 test('complete OAuth callback creates hashed local session and consumes state',async t=>{
   const {env,DB}=await fixture();
@@ -117,7 +117,12 @@ test('complete OAuth callback creates hashed local session and consumes state',a
   const start=await worker.fetch(new Request(base+'/auth/login?next=assistant'),env);
   assert.equal(new URL(start.headers.get('location')).origin,env.ACCOUNTS_ISSUER);
   const params=new URL(start.headers.get('location')).searchParams;
-  const browser=start.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
+  const another=await worker.fetch(new Request(base+'/auth/login'),env);
+  const firstCookie=start.headers.getSetCookie()[0],secondCookie=another.headers.getSetCookie()[0];
+  assert.notEqual(firstCookie.split('=')[0],secondCookie.split('=')[0]);
+  assert.match(firstCookie,/Max-Age=1800/);
+  assert.match(firstCookie,/HttpOnly; SameSite=Lax/);
+  const browser=[firstCookie,secondCookie].map(c=>c.split(';')[0]).join('; ');
   const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
   const jwk=await crypto.subtle.exportKey('jwk',pair.publicKey);jwk.kid='test';
   const at=Math.floor(Date.now()/1000);
@@ -125,11 +130,12 @@ test('complete OAuth callback creates hashed local session and consumes state',a
   const payload=enc({alg:'RS256',kid:'test'})+'.'+enc({iss:env.ACCOUNTS_ISSUER,aud:env.ACCOUNTS_CLIENT_ID,sub:'123',nonce:params.get('nonce'),iat:at,exp:at+1000});
   const sig=await crypto.subtle.sign('RSASSA-PKCS1-v1_5',pair.privateKey,new TextEncoder().encode(payload));
   const token=payload+'.'+Buffer.from(sig).toString('base64url');
-  t.mock.method(globalThis,'fetch',async(url,options)=>{
+  t.mock.method(globalThis,'fetch',async()=>{throw Error('Public fetch must not be used for official binding');});
+  env.ACCOUNTS={fetch:async(url,options)=>{
     if(url.endsWith('/oauth/token')){
       assert.equal(await hash(options.body.get('code_verifier')),params.get('code_challenge'));
       assert.equal(options.body.get('code'),'real-code');
-      return Response.json({id_token:token,access_token:'provider-access-token',expires_in:500});
+      return Response.json({id_token:token,access_token:'provider-access-token',token_type:'Bearer',expires_in:500});
     }
     if(url.endsWith('/.well-known/jwks.json'))return Response.json({keys:[jwk]});
     if(url.endsWith('/oauth/userinfo')){
@@ -137,7 +143,7 @@ test('complete OAuth callback creates hashed local session and consumes state',a
       return Response.json({sub:'123',name:'Cris'});
     }
     throw Error('Unexpected request');
-  });
+  }};
   const url=base+'/auth/callback?code=real-code&state='+params.get('state');
   const response=await worker.fetch(new Request(url,{headers:{Cookie:browser}}),env);
   assert.equal(response.headers.get('location'),'/#assistant');
@@ -145,9 +151,10 @@ test('complete OAuth callback creates hashed local session and consumes state',a
   const session=await worker.fetch(new Request(base+'/api/session',{headers:{Cookie:value}}),env);
   const signedIn=await session.json();assert.equal(signedIn.user.name,'Cris');assert.equal(signedIn.user.id,legacy);assert.equal(signedIn.homes[0].id,home);
   assert.equal(DB.db.prepare('SELECT count(*) AS n FROM sessions WHERE token_hash=?').get(value.split('=')[1]).n,0);
-  assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,0);
+  assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,1);
+  assert.ok(!response.headers.getSetCookie().some(c=>c.startsWith(secondCookie.split('=')[0]+'=')));
   const replay=await worker.fetch(new Request(url,{headers:{Cookie:browser}}),env);
-  assert.match(replay.headers.get('location'),/auth_error=login/);
+  assert.match(replay.headers.get('location'),/auth_error=expired/);
 });
 test('private addresses and router fields validate and only allow private gateway IPv4',()=>{
   assert.equal(privateGateway('192.168.1.1'),true);
@@ -348,4 +355,26 @@ test('expired invitations and pending revocations cannot be activated',async()=>
   const second=await (await req(path,{method:'POST',body:{}})).json();
   assert.equal((await req(path+'/'+second.id,{method:'DELETE'})).status,200);
   assert.equal((await activate(second.code)).status,404);
+});
+
+test('OAuth distinguishes missing cookies, provider rejection and legacy attempts',async()=>{
+  const {env,DB}=await fixture();
+  const start=await worker.fetch(new Request(base+'/auth/login'),env);
+  const state=new URL(start.headers.get('location')).searchParams.get('state');
+  const browser=start.headers.getSetCookie()[0].split(';')[0].split('=')[1].split('.')[0];
+  const url=base+'/auth/callback?code=fake-code&state='+state;
+  const noCookie=await worker.fetch(new Request(url),env);
+  assert.equal(noCookie.headers.get('location'),'/?auth_error=browser#inicio');
+  assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,1);
+  let called=0;
+  env.ACCOUNTS={fetch:async(url,options)=>{
+    called++;assert.ok(url.endsWith('/oauth/token'));
+    assert.equal(options.body.get('code'),'fake-code');
+    return Response.json({error:'invalid_grant',error_description:'private provider text'},{status:400});
+  }};
+  const result=await worker.fetch(new Request(url,{headers:{Cookie:'home_oauth='+browser+'; home_oauth_next=assistant'}}),env);
+  assert.equal(result.headers.get('location'),'/?auth_error=token_invalid_grant#assistant');
+  assert.equal(called,1);
+  assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,0);
+  assert.ok(!result.headers.getSetCookie().some(c=>c.startsWith('home_session=')));
 });
