@@ -26,7 +26,7 @@ test('authenticated family forms create, rename and join households; AI form ren
   globalThis.Node=FakeNode;
   globalThis.document={querySelector:s=>nodes[s],querySelectorAll:()=>[],createElement:t=>new FakeNode(t),createTextNode:t=>new FakeNode('',t)};
   globalThis.window={addEventListener:(k,v)=>{events[k]=v;}};
-  globalThis.location={hash:'#family',search:'',pathname:'/'};
+  globalThis.location={hash:'#family',search:'',pathname:'/',origin:'https://home.example.test'};
   globalThis.fetch=async(path,opt={})=>{
     const method=opt.method||'GET';
     const data=opt.body?JSON.parse(opt.body):null;
@@ -35,6 +35,8 @@ test('authenticated family forms create, rename and join households; AI form ren
     if(path==='/api/homes'&&method==='GET')return Response.json(homes);
     if(path==='/api/homes'&&method==='POST'){homes=[{...home,name:data.name}];return Response.json({id:home.id},{status:201});}
     if(path==='/api/homes/home-1/members')return Response.json([{id:owner.id,name:owner.name,role:'owner'}]);
+    if(path==='/api/homes/home-1/family-access'&&method==='GET')return Response.json([]);
+    if(path==='/api/homes/home-1/family-access'&&method==='POST')return Response.json({id:'invite-test',code:'A'.repeat(43)});
     if(path==='/api/homes/home-1/private')return Response.json({profile:null,version:null});
     if(path==='/api/homes/home-1/scan')return Response.json({profile:{schema:1,mode:'passive',network:'192.168.1.0/24',gateway:'192.168.1.1',local:'192.168.1.20',observedAt:Math.floor(Date.now()/1000),devices:[{ip:'192.168.1.20',state:'LOCAL'}]},version:1});
     if(path==='/api/homes/home-1/items')return Response.json([]);
@@ -55,6 +57,12 @@ test('authenticated family forms create, rename and join households; AI form ren
     const rename=await until(()=>findForm('Renombrar'),'rename household');
     assert.ok(view.textContent.includes('Miembros de Casa de prueba'));
     assert.equal(rename.elements.namedItem('value').attrs.required,'');
+    const generate=await until(()=>view.all(n=>n.tagName==='BUTTON'&&n.textContent==='Generar enlace familiar')[0],'family invite');
+    await generate.events.click();
+    const share=await until(()=>view.all(n=>n.attrs.id==='family-share-link')[0],'family link');
+    assert.equal(share.value,'https://home.example.test/#family-access/'+'A'.repeat(43));
+    await until(()=>nodes['#notices'].textContent.includes('Invitación familiar creada.'),'invite created');
+
     submit(rename,'Casa renombrada');
     await until(()=>view.textContent.includes('Miembros de Casa renombrada'),'renamed household');
     const join=findForm('Unirme');
@@ -115,5 +123,37 @@ test('guest assistant renders form and sends a question without account',async()
     await ask.events.submit({preventDefault(){},currentTarget:ask});
     assert.ok(view.textContent.includes('Prueba una lista.'));
     assert.ok(!view.textContent.includes('no está disponible'));
+  }finally{for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
+});
+
+test('family invite activation accepts name and matching PIN without routing to AtDev Accounts',async()=>{
+  const nodes=Object.fromEntries(['#view','#notices','#account','#tools'].map(id=>[id,new FakeNode('div')]));
+  const original={document:globalThis.document,Node:globalThis.Node,window:globalThis.window,location:globalThis.location,fetch:globalThis.fetch};
+  const events={},code='C'.repeat(43),home={id:'home-1',name:'Casa familiar',role:'member'};let activated=false;
+  globalThis.Node=FakeNode;
+  globalThis.document={querySelector:s=>nodes[s],querySelectorAll:()=>[],createElement:t=>new FakeNode(t),createTextNode:t=>new FakeNode('',t)};
+  globalThis.window={addEventListener:(key,fn)=>{events[key]=fn;}};
+  globalThis.location={hash:'#family-access/'+code,search:'',pathname:'/',origin:'https://home.example.test',replace(hash){this.hash=hash;events.hashchange();}};
+  globalThis.fetch=async(path,opt={})=>{
+    const data=opt.body?JSON.parse(opt.body):null;
+    if(path==='/api/session')return Response.json({user:activated?{name:'Mamá',id:'family:1',kind:'family'}:null,accountsConfigured:true,aiEnabled:true,aiGuestEnabled:true,homes:activated?[home]:[]});
+    if(path==='/api/family/status'){assert.equal(data.code,code);return Response.json({state:'pending'});}
+    if(path==='/api/family/activate'){assert.deepEqual(data,{code,pin:'582941',name:'Mamá'});activated=true;return Response.json({ok:true},{status:201});}
+    if(path==='/api/homes/home-1/items')return Response.json([]);
+    throw Error('Unexpected request '+path);
+  };
+  try{
+    await import('../public/app.js?family-profile-regression');
+    const view=nodes['#view'],form=await until(()=>view.all(n=>n.tagName==='FORM'&&n.textContent.includes('Activar y entrar'))[0],'PIN activation form');
+    assert.equal(form.elements.namedItem('family-pin').attrs.type,'password');
+    form.elements.namedItem('family-name').value='Mamá';
+    form.elements.namedItem('family-pin').value='582941';form.elements.namedItem('family-pin-confirm').value='582940';
+    form.events.submit({preventDefault(){},currentTarget:form});
+    assert.ok(nodes['#notices'].textContent.includes('Los PIN no coinciden'));assert.equal(activated,false);
+    form.elements.namedItem('family-pin-confirm').value='582941';
+    form.events.submit({preventDefault(){},currentTarget:form});
+    await until(()=>view.textContent.includes('Vista general del hogar'),'family profile home');
+    assert.equal(activated,true);assert.equal(globalThis.location.hash,'#panel');assert.ok(nodes['#account'].textContent.includes('Mamá'));
+    assert.ok(!nodes['#tools'].textContent.includes('Dirección y red del hogar'));
   }finally{for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
 });

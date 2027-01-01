@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.5.1';
+const VERSION='0.6.0';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -36,7 +36,12 @@ function homeName(v){if(typeof v!=='string'||!v.trim()||v.trim().length>80)fail(
 function requireSameOrigin(req){if(req.headers.get('Origin')!==origin(req))fail(403,'Origen no permitido.');}
 async function session(req,env){
   const token=cookie(req,'home_session');if(!/^[A-Za-z0-9_-]{43}$/.test(token)||!env.DB)return null;
-  return one(env,'SELECT u.id,u.name FROM sessions s JOIN users u ON u.id=s.user_id WHERE token_hash=? AND expires_at>?',await hash(token),now());
+  return one(env,`SELECT u.id,u.name,CASE WHEN u.id LIKE 'family:%' THEN 'family' ELSE 'account' END AS kind
+    FROM sessions s JOIN users u ON u.id=s.user_id
+    LEFT JOIN family_access f ON u.id='family:'||f.id
+    WHERE s.token_hash=? AND s.expires_at>? AND (u.id NOT LIKE 'family:%' OR
+      (f.revoked_at IS NULL AND f.pin_hash IS NOT NULL AND EXISTS
+      (SELECT 1 FROM memberships m WHERE m.user_id=u.id AND m.home_id=f.home_id AND m.role='member')))`,await hash(token),now());
 }
 async function membership(env,user,id,owner=false){
   const row=await one(env,'SELECT role FROM memberships WHERE home_id=? AND user_id=?',id,user.id);
@@ -247,6 +252,129 @@ async function privateProfile(req,env,user,home,scan=false){
   }
   fail(405,'Método no permitido.');
 }
+const FAMILY_SESSION_TTL=7*86400;
+const FAMILY_INVITE_TTL=86400;
+const FAMILY_ATTEMPTS=5;
+const FAMILY_WINDOW=900;
+function familyCode(value){
+  if(typeof value!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(value))fail(400,'Enlace familiar no válido.');
+  return value;
+}
+function validPin(pin,creating=false){
+  if(typeof pin!=='string'||!/^\d{6,8}$/.test(pin))fail(400,'El PIN debe tener entre 6 y 8 números.');
+  if(creating&&(/^([0-9])\1+$/.test(pin)||['123456','654321','1234567','7654321','12345678','87654321','012345','123123','121212'].includes(pin)))fail(400,'Elige un PIN menos fácil de adivinar.');
+  return pin;
+}
+async function familyPinHash(env,id,pin,salt){
+  // Derive an independent secret from the existing server key, never expose
+  // the actual PIN or store a fast, unkeyed PIN hash.
+  let root;
+  try{const bytes=from64(env.HOME_PRIVATE_KEY||'');if(bytes.length!==32)throw Error('bad key');root=await crypto.subtle.importKey('raw',bytes,'HKDF',false,['deriveKey']);}
+  catch{fail(503,'El acceso familiar todavía no está configurado.');}
+  const key=await crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:encoder.encode('AtDev Home PIN v1'),info:encoder.encode(id)},root,{name:'HMAC',hash:'SHA-256',length:256},false,['sign']);
+  const peppered=await crypto.subtle.sign('HMAC',key,encoder.encode(pin));
+  const material=await crypto.subtle.importKey('raw',peppered,'PBKDF2',false,['deriveBits']);
+  return b64(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt:from64(salt),iterations:100000},material,256));
+}
+function safeEqual(a,b){
+  if(typeof a!=='string'||typeof b!=='string'||a.length!==b.length)return false;
+  let diff=0;for(let i=0;i<a.length;i++)diff|=a.charCodeAt(i)^b.charCodeAt(i);return diff===0;
+}
+function familyCookie(req,token){return { ...headers, 'Content-Type':'application/json','Set-Cookie':setCookie(req,'home_session',token,FAMILY_SESSION_TTL)};}
+async function familyEntry(req,env,path,user){
+  if(user)fail(409,'Cierra tu sesión actual antes de entrar con otro perfil.');
+  if(!env.DB||!configured(req,env))fail(503,'El acceso familiar no está disponible.');
+  const {code,pin,name}=await body(req),digest=await hash(familyCode(code)),stamp=now();
+  const access=await one(env,'SELECT id,home_id,pin_hash,salt,expires_at,revoked_at FROM family_access WHERE token_hash=?',digest);
+  if(!access||access.revoked_at!==null||(!access.pin_hash&&access.expires_at<=stamp))fail(404,'Este enlace familiar no es válido o caducó. Pide uno nuevo a quien administra tu hogar.');
+  if(path==='/api/family/status')return json({state:access.pin_hash?'active':'pending'});
+  const userId='family:'+access.id;
+  if(path==='/api/family/activate'){
+    if(access.pin_hash)fail(409,'Este perfil ya está activado. Entra con tu PIN.');
+    const display=homeName(name),chosen=validPin(pin,true),salt=b64(crypto.getRandomValues(new Uint8Array(16)));
+    const verifier=await familyPinHash(env,access.id,chosen,salt),token=random(),tokenHash=await hash(token);
+    // Every statement is conditional on the winning random salt. D1 batch is
+    // atomic: only one activation can create the member/session, including resets.
+    const result=await env.DB.batch([
+      query(env,`UPDATE family_access SET pin_hash=?,salt=?,attempts=0,window_until=0
+        WHERE id=? AND token_hash=? AND pin_hash IS NULL AND revoked_at IS NULL AND expires_at>?
+        AND ((SELECT COUNT(*) FROM memberships WHERE home_id=family_access.home_id)<30 OR
+        EXISTS(SELECT 1 FROM memberships WHERE user_id=? AND home_id=family_access.home_id AND role='member'))`,verifier,salt,access.id,digest,stamp,userId),
+      query(env,`INSERT INTO users SELECT ?,?,? FROM family_access WHERE id=? AND token_hash=? AND salt=?
+        ON CONFLICT(id) DO UPDATE SET name=excluded.name`,userId,display,stamp,access.id,digest,salt),
+      query(env,`INSERT OR IGNORE INTO memberships SELECT home_id,?,'member',? FROM family_access WHERE id=? AND token_hash=? AND salt=?`,userId,stamp,access.id,digest,salt),
+      query(env,`INSERT INTO sessions SELECT ?,?,? FROM family_access WHERE id=? AND token_hash=? AND salt=?`,tokenHash,userId,stamp+FAMILY_SESSION_TTL,access.id,digest,salt)
+    ]);
+    if(!result[0].meta.changes||!result[3].meta.changes)fail(409,'No se pudo activar el enlace. Puede haber sido utilizado o el hogar está lleno.');
+    return new Response(JSON.stringify({ok:true}),{status:201,headers:familyCookie(req,token)});
+  }
+  if(path==='/api/family/login'){
+    if(!access.pin_hash)fail(409,'Primero activa tu perfil familiar.');
+    const chosen=validPin(pin);
+    // An atomic counter per random access link prevents concurrent brute force.
+    const reserved=await one(env,`UPDATE family_access SET attempts=CASE WHEN window_until<=? THEN 1 ELSE attempts+1 END,
+      window_until=CASE WHEN window_until<=? THEN ? ELSE window_until END
+      WHERE id=? AND token_hash=? AND pin_hash=? AND revoked_at IS NULL AND (window_until<=? OR attempts<?)
+      RETURNING id`,stamp,stamp,stamp+FAMILY_WINDOW,access.id,digest,access.pin_hash,stamp,FAMILY_ATTEMPTS);
+    if(!reserved)fail(429,'Demasiados intentos. Espera 15 minutos o pide que restablezcan tu acceso.');
+    const correct=await familyPinHash(env,access.id,chosen,access.salt);
+    if(!safeEqual(correct,access.pin_hash))fail(401,'PIN incorrecto.');
+    const token=random(),tokenHash=await hash(token);
+    const result=await env.DB.batch([
+      query(env,`INSERT INTO sessions SELECT ?,?,? FROM family_access f WHERE f.id=? AND f.token_hash=? AND f.pin_hash=? AND f.revoked_at IS NULL
+        AND EXISTS(SELECT 1 FROM memberships m WHERE m.home_id=f.home_id AND m.user_id=? AND m.role='member')`,tokenHash,userId,stamp+FAMILY_SESSION_TTL,access.id,digest,access.pin_hash,userId),
+      query(env,'UPDATE family_access SET attempts=0,window_until=0 WHERE id=? AND token_hash=? AND pin_hash=? AND revoked_at IS NULL',access.id,digest,access.pin_hash)
+    ]);
+    if(!result[0].meta.changes)fail(403,'Tu acceso familiar ya no está disponible.');
+    return new Response(JSON.stringify({ok:true}),{headers:familyCookie(req,token)});
+  }
+  fail(404,'No encontrado.');
+}
+async function revokeFamily(env,home,id){
+  const stamp=now(),userId='family:'+id;
+  const result=await env.DB.batch([
+    query(env,'UPDATE family_access SET revoked_at=? WHERE id=? AND home_id=? AND revoked_at IS NULL',stamp,id,home),
+    query(env,`DELETE FROM sessions WHERE user_id=? AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND revoked_at IS NOT NULL)`,userId,id,home),
+    query(env,`DELETE FROM memberships WHERE user_id=? AND home_id=? AND role='member' AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND revoked_at IS NOT NULL)`,userId,home,id,home)
+  ]);
+  return result[0].meta.changes;
+}
+async function familyAdmin(req,env,user,home,item){
+  await membership(env,user,home,true);
+  if(user.kind==='family')fail(403,'Solo una cuenta administradora puede gestionar invitaciones.');
+  const method=req.method,stamp=now();
+  if(!item&&method==='GET'){
+    const rows=await all(env,`SELECT f.id,u.name,CASE WHEN f.pin_hash IS NOT NULL THEN 'active' WHEN f.expires_at>? THEN 'pending' ELSE 'expired' END AS state,
+      f.expires_at FROM family_access f LEFT JOIN users u ON u.id='family:'||f.id WHERE f.home_id=? AND f.revoked_at IS NULL
+      ORDER BY f.created_at DESC LIMIT 60`,stamp,home);
+    return json(rows);
+  }
+  if(!item&&method==='POST'){
+    const id=crypto.randomUUID(),code=random(),digest=await hash(code);
+    const result=await run(env,`INSERT INTO family_access(id,home_id,token_hash,expires_at,created_at)
+      SELECT ?,?,?,?,? WHERE (SELECT COUNT(*) FROM family_access WHERE home_id=? AND revoked_at IS NULL AND pin_hash IS NULL AND expires_at>?)<10
+      AND (SELECT COUNT(*) FROM memberships WHERE home_id=?)<30`,id,home,digest,stamp+FAMILY_INVITE_TTL,stamp,home,stamp,home);
+    if(!result.meta.changes)fail(429,'Hay demasiadas invitaciones pendientes o el hogar está lleno.');
+    return json({id,code,expiresIn:FAMILY_INVITE_TTL},201);
+  }
+  if(item&&/^[a-f0-9-]{36}$/.test(item)&&method==='DELETE'){
+    if(!await revokeFamily(env,home,item))fail(404,'Acceso no encontrado.');
+    return json({ok:true});
+  }
+  if(item&&/^[a-f0-9-]{36}$/.test(item)&&method==='PATCH'){
+    const {action}=await body(req);if(action!=='reset')fail(400,'Acción no válida.');
+    const code=random(),digest=await hash(code),userId='family:'+item;
+    // Reset only an existing member, preserving their id, authorship and family records.
+    const result=await env.DB.batch([
+      query(env,`UPDATE family_access SET token_hash=?,expires_at=?,pin_hash=NULL,salt=NULL,attempts=0,window_until=0
+        WHERE id=? AND home_id=? AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM memberships WHERE user_id=? AND home_id=? AND role='member')`,digest,stamp+FAMILY_INVITE_TTL,item,home,userId,home),
+      query(env,`DELETE FROM sessions WHERE user_id=? AND EXISTS(SELECT 1 FROM family_access WHERE id=? AND home_id=? AND token_hash=?)`,userId,item,home,digest)
+    ]);
+    if(!result[0].meta.changes)fail(404,'Perfil familiar no encontrado.');
+    return json({id:item,code,expiresIn:FAMILY_INVITE_TTL});
+  }
+  fail(405,'Método no permitido.');
+}
 async function api(req,env,path){
   const method=req.method;
   if(path==='/api/health'&&method==='GET')return json({ok:true,version:VERSION,accountsConfigured:configured(req,env),databaseBound:!!env.DB,aiEnabled:aiEnabled(env),aiGuestEnabled:guestEnabled(req,env),privateProfileConfigured:typeof env.HOME_PRIVATE_KEY==='string'&&env.HOME_PRIVATE_KEY.length===43});
@@ -261,15 +389,18 @@ async function api(req,env,path){
     return new Response(JSON.stringify({ok:true}),{headers:{...headers,'Content-Type':'application/json','Set-Cookie':setCookie(req,'home_session','',0)}});
   }
   const user=await session(req,env);
+  if(['/api/family/status','/api/family/activate','/api/family/login'].includes(path)&&method==='POST')return familyEntry(req,env,path,user);
   if(path==='/api/assistant'&&method==='POST')return ai(req,env,user);
-  if(!user)fail(401,'Inicia sesión con AtDev Accounts.');
+  if(!user)fail(401,'Inicia sesión con AtDev Accounts o con tu perfil familiar.');
   if(path==='/api/homes'&&method==='GET')return json(await homes(env,user));
   if(path==='/api/homes'&&method==='POST'){
+    if(user.kind==='family')fail(403,'Los perfiles familiares no pueden crear hogares.');
     const {name}=await body(req),id=crypto.randomUUID();
     if((await homes(env,user)).length>=10)fail(409,'Límite de hogares alcanzado.');
     await env.DB.batch([query(env,'INSERT INTO homes VALUES(?,?,?)',id,homeName(name),now()),query(env,'INSERT INTO memberships VALUES(?,?,?,?)',id,user.id,'owner',now())]);return json({id},201);
   }
   if(path==='/api/join'&&method==='POST'){
+    if(user.kind==='family')fail(403,'Los perfiles familiares solo pertenecen a su hogar invitado.');
     const {code}=await body(req);
     if(typeof code!=='string'||!/^[A-Za-z0-9_-]{43}$/.test(code.trim()))fail(400,'Código de invitación no válido.');
     if((await homes(env,user)).length>=10)fail(409,'Límite de hogares alcanzado.');
@@ -281,10 +412,11 @@ async function api(req,env,path){
     if(!result[1].meta.changes)fail(404,'Invitación no válida, vencida o sin cupo.');
     return json({ok:true});
   }
-  const match=path.match(/^\/api\/homes\/([a-f0-9-]{36})(?:\/(items|members|invites|private|scan)(?:\/([^/]+))?)?$/);
+  const match=path.match(/^\/api\/homes\/([a-f0-9-]{36})(?:\/(items|members|invites|private|scan|family-access)(?:\/([^/]+))?)?$/);
   if(!match)fail(404,'No encontrado.');
   const [,home,resource,item]=match;
   await membership(env,user,home);
+  if(resource==='family-access')return familyAdmin(req,env,user,home,item);
   if((resource==='private'||resource==='scan')&&!item)return privateProfile(req,env,user,home,resource==='scan');
   if(!resource&&method==='PATCH'){
     await membership(env,user,home,true);const {name}=await body(req);
@@ -296,6 +428,7 @@ async function api(req,env,path){
   if(resource==='members'&&item&&method==='DELETE'){
     await membership(env,user,home,true);
     const id=decodeURIComponent(item);
+    if(id.startsWith('family:')){if(!await revokeFamily(env,home,id.slice(7)))fail(404,'Acceso no encontrado.');return json({ok:true});}
     await run(env,'DELETE FROM memberships WHERE home_id=? AND user_id=? AND role=\'member\'',home,id);return json({ok:true});
   }
   if(resource==='invites'&&!item&&method==='POST'){

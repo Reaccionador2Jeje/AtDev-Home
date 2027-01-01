@@ -26,6 +26,10 @@ let user=null, homes=[], active='', items=[], demo=false, available=false, aiEna
 let current='', busy=false, editor=null, search='', month=todayMonth(), chat=[], rendered=0, lastNotice='';
 let organizerRows=[],organizerErrors=[],organizerText='',organizerLabel='';
 function clearOrganizer(){organizerRows=[];organizerErrors=[];organizerText='';organizerLabel='';}
+let familyShare=null;
+const familyProfile=()=>user?.kind==='family';
+function familyURL(code){return location.origin+'/#family-access/'+code;}
+function shareFamily(result){familyShare={id:result.id,url:familyURL(result.code)};}
 let assistantBusy=false,assistantDraft='',assistantConsent=false,assistantError='';
 function message(text,error=false){notices.replaceChildren(h('div',{class:error?'error':'status',role:error?'alert':'status'},text));}
 function clearMessage(){notices.replaceChildren();}
@@ -43,12 +47,12 @@ function loadDemo(){
 function saveDemo(){localStorage.setItem(localKey,JSON.stringify(items));}
 function account(){
   const bar=$('#account');bar.replaceChildren();
-  if(user){bar.append(h('span',{},user.name),button('Cerrar sesión',()=>perform(async()=>{await api('/logout','POST',{});user=null;homes=[];active='';items=[];chat=[];assistantDraft='';assistantConsent=false;assistantError='';location.hash='inicio';},'Sesión cerrada.')));}
+  if(user){bar.append(h('span',{},user.name),button('Cerrar sesión',()=>perform(async()=>{await api('/logout','POST',{});user=null;homes=[];active='';items=[];chat=[];familyShare=null;assistantDraft='';assistantConsent=false;assistantError='';location.hash='inicio';},'Sesión cerrada.')));}
   else if(demo){bar.append(h('span',{},'Modo de prueba'),button('Salir',()=>{demo=false;items=[];active='';location.hash='inicio';account();render();}));}
-  else bar.append(h('a',{href:'/auth/login'},'Entrar con AtDev Accounts'));
+  else bar.append(h('a',{href:'/auth/login'},'Entrar con AtDev Accounts'),link('Entrar con PIN','family-access'));
 }
 function tools(){
-  const rows=[['panel','Vista general'],['organizer','Organizador rápido'],...Object.entries(sections).map(([k,v])=>[k,v.name]),['network','Dirección y red del hogar'],['assistant','Asistente IA']];
+  const rows=[['panel','Vista general'],['organizer','Organizador rápido'],...Object.entries(sections).map(([k,v])=>[k,v.name]),...(!familyProfile()?[['network','Dirección y red del hogar']]:[]),['assistant','Asistente IA']];
   $('#tools').replaceChildren(...rows.map(([key,label])=>link(label,key,current===key?'active':'')));
   document.querySelectorAll('nav a').forEach(a=>{const on=a.getAttribute('href')==='#'+current;a.classList.toggle('active',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
 }
@@ -78,24 +82,24 @@ const enter=()=>h('a',{class:'button primary',href:'/auth/login'},'Entrar con At
 const demoButton=()=>button('Probar sin cuenta',startDemo);
 function intro(){
   return [
-    h('section',{class:'intro'},h('h1',{},'Tu hogar, en un solo lugar'),p('Una forma sencilla de organizar la vida familiar: compras, calendario, gastos, tareas y mucho más.','lead'),links(user||demo?link('Abrir mi hogar','panel','button primary'):enter(),!user&&!demo?demoButton():null,link('Cómo funciona','help','button'))),
+    h('section',{class:'intro'},h('h1',{},'Tu hogar, en un solo lugar'),p('Una forma sencilla de organizar la vida familiar: compras, calendario, gastos, tareas y mucho más.','lead'),links(user||demo?link('Abrir mi hogar','panel','button primary'):enter(),!user&&!demo?link('Entrar como familiar (PIN)','family-access','button'):null,!user&&!demo?demoButton():null,link('Cómo funciona','help','button'))),
     !online?h('div',{class:'notice'},'La sincronización no está disponible en esta instalación. Puedes probar las herramientas en modo local.'):!available&&!user?h('div',{class:'notice'},'El acceso con AtDev Accounts necesita que se registre este sitio. Mientras tanto, puedes utilizar el modo de prueba.'):null,
     h('h2',{},'Herramientas para el día a día'),
     h('div',{class:'section-grid'},Object.entries(sections).map(([key,s])=>h('article',{},h('h3',{},link(s.name,key)),p(s.description))),
     ),
-    h('h2',{},'Una cuenta, varios servicios'),p('Con AtDev Accounts, cada familiar utiliza su propia cuenta. Tú decides a quién invitar a tu hogar. No necesitas instalar nada ni saber programar.'),
+    h('h2',{},'Una cuenta, varios servicios'),p('Una persona administra el hogar con AtDev Accounts. Los demás pueden entrar con un enlace privado y un PIN, sin crear una cuenta nueva.'),
     h('a',{href:'https://atdev-accounts.cristopheriguaran-7.workers.dev/',target:'_blank',rel:'noopener noreferrer'},'Conocer AtDev Accounts ↗')
   ];
 }
 function gate(){
-  return [ ...title('Accede a tu hogar','Para compartir datos necesitas una cuenta AtDev. El modo de prueba es privado de este navegador y no sincroniza.'),links(enter(),demoButton()),user?link('Crear o unirse a un hogar','family','button primary'):null ];
+  return [ ...title('Accede a tu hogar','Entra con AtDev Accounts o con el enlace privado y PIN que te asignó tu familia. El modo de prueba no sincroniza.'),links(enter(),link('Entrar con PIN','family-access','button'),demoButton()),user?link('Crear o unirse a un hogar','family','button primary'):null ];
 }
 const currency=(n)=>money(n);
 const stat=(label,value)=>h('div',{},h('span',{class:'muted'},label),h('strong',{},value));
 const stats=(...stats)=>h('div',{class:'stats'},stats);
 function homePicker(){
   if(demo)return p('Modo de prueba: los datos se guardan únicamente en este navegador. No introduzcas datos privados.','notice');
-  const select=h('select',{id:'home-picker','aria-label':'Hogar activo',onchange:e=>perform(async()=>{active=e.target.value;editor=null;lastNotice='';clearOrganizer();await reload();})});
+  const select=h('select',{id:'home-picker','aria-label':'Hogar activo',onchange:e=>perform(async()=>{active=e.target.value;editor=null;lastNotice='';familyShare=null;clearOrganizer();await reload();})});
   for(const home of homes)select.append(h('option',{value:home.id,selected:home.id===active},home.name));
   return toolbar(h('label',{for:'home-picker'},'Hogar:'),select,button('Actualizar',()=>perform(reload,'Datos actualizados.')),link('Administrar','family','button'));
 }
@@ -113,7 +117,7 @@ function panel(){
       h('article',{},h('h3',{},link('Despensa','pantry')),near.length?h('ul',{class:'summary-list'},near.slice(0,5).map(i=>h('li',{},i.data.title+' · '+i.data.date))):p('No hay vencimientos próximos.')),
       h('article',{},h('h3',{},link('Menú semanal','meals')),p('Organiza las comidas y guarda tus platos favoritos.')),
       h('article',{},h('h3',{},link('Asistente','assistant')),p('Preguntas cotidianas y ayuda para organizarte.')),
-      h('article',{},h('h3',{},link('Dirección y red del hogar','network')),p('Ficha privada, mediciones y acceso local al router para el administrador.'))
+      !familyProfile()?h('article',{},h('h3',{},link('Dirección y red del hogar','network')),p('Ficha privada, mediciones y acceso local al router para el administrador.')):null
     ),
     h('h2',{},'Todas las herramientas'),
     h('div',{class:'section-grid'},Object.entries(sections).map(([key,s])=>h('article',{},h('h3',{},link(s.name,key)),p(s.description))))
@@ -251,24 +255,82 @@ function organizerPage(){
 function simpleForm(label,buttonLabel,fn){
   return h('form',{class:'form',onsubmit:e=>{e.preventDefault();const value=e.currentTarget.elements.namedItem('value').value;perform(()=>fn(value),'Cambios guardados.');}},h('label',{for:'field-value-'+buttonLabel.replace(/\s+/g,'-')},label),h('input',{name:'value',id:'field-value-'+buttonLabel.replace(/\s+/g,'-'),required:true,maxlength:80}),h('div',{},h('button',{type:'submit',class:'primary'},buttonLabel)));
 }
+function familyCodeFromInput(value){
+  const raw=String(value||'').trim();
+  if(/^[A-Za-z0-9_-]{43}$/.test(raw))return raw;
+  try{const u=new URL(raw);if(u.origin===location.origin&&/^#family-access\/[A-Za-z0-9_-]{43}$/.test(u.hash))return u.hash.split('/')[1];}catch{}
+  throw Error('Pega el enlace privado de AtDev Home o su código de acceso.');
+}
+function familySharePanel(){
+  if(!familyShare)return null;
+  return h('div',{class:'notice'},
+    h('strong',{},'Enlace privado listo para compartir'),
+    p('Envíaselo solo a la persona invitada. Caduca en 24 horas si no se activa. Después podrá usar ese mismo enlace con su PIN.'),
+    h('input',{id:'family-share-link',type:'text',readOnly:true,value:familyShare.url,'aria-label':'Enlace privado familiar'}),
+    links(button('Copiar enlace',async()=>{try{await navigator.clipboard.writeText(familyShare.url);message('Enlace copiado.');}catch{message('Selecciona y copia el enlace manualmente.');}}),button('Ocultar enlace',()=>{familyShare=null;render();})));
+}
 async function familyPage(){
   if(demo)return [...title('Mi familia','Inicia sesión para invitar a personas reales. No hay datos compartidos en el modo de prueba.'),enter()];
   if(!user)return gate();
-  const selected=homes.find(x=>x.id===active);
-  let memberRows=[];
+  const selected=homes.find(x=>x.id===active),homeId=active;
+  let memberRows=[],accessRows=[];
   if(selected){
-    const members=await api('/homes/'+active+'/members');
-    memberRows=members.map(m=>h('article',{class:'entry'},h('div',{},h('h3',{},m.name),p(m.role==='owner'?'Administrador':'Familiar','muted')),selected.role==='owner'&&m.role!=='owner'?button('Quitar acceso',()=>{if(confirm('¿Quitar acceso a '+m.name+'?'))perform(()=>api('/homes/'+active+'/members/'+encodeURIComponent(m.id),'DELETE'),'Acceso eliminado.');},'danger'):null));
+    const members=await api('/homes/'+homeId+'/members');
+    memberRows=members.filter(m=>selected.role!=='owner'||!m.id.startsWith('family:')).map(m=>h('article',{class:'entry'},h('div',{},h('h3',{},m.name),p(m.role==='owner'?'Administrador':m.id.startsWith('family:')?'Perfil familiar con PIN':'Familiar','muted')),selected.role==='owner'&&m.role!=='owner'?button('Quitar acceso',()=>{if(confirm('¿Quitar acceso a '+m.name+'?'))perform(()=>api('/homes/'+homeId+'/members/'+encodeURIComponent(m.id),'DELETE'),'Acceso eliminado.');},'danger'):null));
+    if(selected.role==='owner'){
+      const profiles=await api('/homes/'+homeId+'/family-access');
+      accessRows=profiles.map(profile=>h('article',{class:'entry'},
+        h('div',{},h('h3',{},profile.name||'Invitación familiar'),p(profile.state==='active'?'Perfil activo · PIN personal':profile.state==='pending'?'Pendiente de activar':'Invitación caducada','muted')),
+        h('div',{class:'entry-actions'},
+          profile.name?button('Restablecer PIN',()=>{if(confirm('¿Cerrar las sesiones de este perfil y generar un enlace nuevo para elegir otro PIN?'))perform(async()=>{shareFamily(await api('/homes/'+homeId+'/family-access/'+profile.id,'PATCH',{action:'reset'}));},'Nuevo enlace generado.');}):null,
+          button('Quitar acceso',()=>{if(confirm('¿Invalidar este enlace y cerrar el acceso familiar? Los registros del hogar se conservan.'))perform(async()=>{await api('/homes/'+homeId+'/family-access/'+profile.id,'DELETE');if(familyShare?.id===profile.id)familyShare=null;},'Acceso familiar eliminado.');},'danger'))));
+    }
   }
-  return [...title('Mi familia','Crea un hogar privado o únete a uno con un código de invitación.'),selected?homePicker():null,
+  return [...title('Mi familia',familyProfile()?'Tu perfil pertenece a este hogar.':'Invita a tu familia sin obligarla a crear una cuenta.'),selected?homePicker():null,
     selected?h('h2',{},'Miembros de '+selected.name):null,memberRows,
-    selected?.role==='owner'?h('section',{},h('h2',{},'Invitar a un familiar'),p('El código es de un solo uso y caduca en 24 horas. Compártelo únicamente con la persona invitada.'),button('Generar código',()=>perform(async()=>{
-      const res=await api('/homes/'+active+'/invites','POST',{});lastNotice=res.code;
-    }),'primary'),lastNotice?h('section',{},h('code',{class:'invite-code'},lastNotice),button('Copiar código',async()=>{try{await navigator.clipboard.writeText(lastNotice);message('Código copiado.');}catch{message('Selecciona y copia el código manualmente.');}})):null,
-    h('h2',{},'Cambiar nombre'),simpleForm('Nuevo nombre','Renombrar',async value=>{await api('/homes/'+active,'PATCH',{name:value});await refreshHomes();})):null,
-    h('h2',{},'Crear otro hogar'),simpleForm('Nombre del hogar','Crear hogar',async value=>{const result=await api('/homes','POST',{name:value});active=result.id;lastNotice='';await refreshHomes();}),
-    h('h2',{},'Unirse a un hogar'),simpleForm('Código de invitación','Unirme',async value=>{await api('/join','POST',{code:value.trim()});lastNotice='';await refreshHomes();})
+    selected?.role==='owner'?h('section',{},
+      h('h2',{},'Invitar sin AtDev Account'),
+      p('Tu familiar podrá ver y editar los registros compartidos. No podrá administrar el hogar ni acceder a la ficha privada de dirección y red. Elegirá su propio PIN.'),
+      button('Generar enlace familiar',()=>perform(async()=>{shareFamily(await api('/homes/'+homeId+'/family-access','POST',{}));},'Invitación familiar creada.'),'primary'),
+      familySharePanel(),accessRows.length?h('h3',{},'Perfiles e invitaciones con PIN'):null,accessRows,
+      h('h2',{},'Invitar con AtDev Accounts'),p('Este código de un solo uso caduca en 24 horas.'),
+      button('Generar código',()=>perform(async()=>{const res=await api('/homes/'+homeId+'/invites','POST',{});lastNotice=res.code;})),
+      lastNotice?h('section',{},h('code',{class:'invite-code'},lastNotice),button('Copiar código',async()=>{try{await navigator.clipboard.writeText(lastNotice);message('Código copiado.');}catch{message('Selecciona y copia el código manualmente.');}})):null,
+      h('h2',{},'Cambiar nombre'),simpleForm('Nuevo nombre','Renombrar',async value=>{await api('/homes/'+homeId,'PATCH',{name:value});await refreshHomes();})):null,
+    !familyProfile()?h('section',{},h('h2',{},'Crear otro hogar'),simpleForm('Nombre del hogar','Crear hogar',async value=>{const result=await api('/homes','POST',{name:value});active=result.id;lastNotice='';familyShare=null;await refreshHomes();}),
+      h('h2',{},'Unirse a un hogar'),simpleForm('Código de invitación','Unirme',async value=>{await api('/join','POST',{code:value.trim()});lastNotice='';familyShare=null;await refreshHomes();})):null
   ];
+}
+async function familyAccessPage(route){
+  if(user)return [...title('Acceso familiar'),p('Ya tienes una sesión abierta. Si quieres entrar como otra persona, cierra la sesión primero.','notice'),link('Ir a mi hogar','panel','button primary')];
+  const code=route.split('/')[1]||'';
+  if(!code)return [...title('Entrar con PIN','Abre el enlace que te compartió quien administra tu hogar, o pégalo aquí.'),
+    h('form',{class:'form',onsubmit:e=>{e.preventDefault();try{location.hash='family-access/'+familyCodeFromInput(e.currentTarget.elements.namedItem('code').value);}catch(error){message(error.message,true);}}},
+      h('label',{for:'family-code'},'Enlace o código privado'),h('input',{id:'family-code',name:'code',required:true,maxlength:300,autocomplete:'off',spellcheck:'false'}),h('button',{type:'submit',class:'primary'},'Continuar')),link('Volver al inicio','inicio')];
+  if(!/^[A-Za-z0-9_-]{43}$/.test(code))return [...title('Enlace familiar no válido'),link('Introducir otro enlace','family-access','button')];
+  let state;try{state=(await api('/family/status','POST',{code})).state;}catch(e){return [...title('Acceso familiar'),p(e.message,'error'),link('Introducir otro enlace','family-access','button')];}
+  const pending=state==='pending';
+  if(!pending&&state!=='active')return [...title('Acceso familiar no disponible'),link('Volver al inicio','inicio')];
+  const pinField=(id,label)=>h('div',{class:'field'},h('label',{for:id},label),h('input',{id,name:id,type:'password',inputmode:'numeric',pattern:'[0-9]{6,8}',minlength:6,maxlength:8,required:true,autocomplete:pending?'new-password':'current-password'}));
+  return [...title(pending?'Activa tu perfil familiar':'¡Bienvenido a tu hogar!',pending?'No necesitas crear una cuenta. Elige tu nombre y un PIN privado.':'Escribe tu PIN personal para abrir el hogar compartido.'),
+    h('form',{class:'form',onsubmit:e=>{
+      e.preventDefault();const form=e.currentTarget,pin=form.elements.namedItem('family-pin').value;
+      if(pending&&pin!==form.elements.namedItem('family-pin-confirm').value){message('Los PIN no coinciden.',true);return;}
+      perform(async()=>{
+        const payload=pending?{code,pin,name:form.elements.namedItem('family-name').value}:{code,pin};
+        await api(pending?'/family/activate':'/family/login','POST',payload);
+        const data=await api('/session');if(!data.user)throw Error('No se pudo abrir la sesión. Comprueba las cookies del navegador.');
+        demo=false;user=data.user;homes=data.homes;active=homes[0]?.id||'';online=true;available=data.accountsConfigured;aiEnabled=data.aiEnabled;aiGuestEnabled=data.aiGuestEnabled===true;await reload();
+        // Keep secrets out of the current address and shared history after entry.
+        location.replace?location.replace('#panel'):(location.hash='panel');
+      },'¡Bienvenido a AtDev Home!');
+    }},
+    pending?h('div',{class:'field'},h('label',{for:'family-name'},'Tu nombre'),h('input',{id:'family-name',name:'family-name',maxlength:80,required:true,autocomplete:'given-name'})):null,
+    pinField('family-pin',pending?'Elige un PIN (6 a 8 números)':'Tu PIN'),
+    pending?pinField('family-pin-confirm','Repite tu PIN'):null,
+    pending?p('Evita PIN fáciles de adivinar. Conserva el enlace privado para volver a entrar.','muted'):p('Si olvidaste el PIN, pide a quien administra tu hogar que lo restablezca.','muted'),
+    h('button',{type:'submit',class:'primary'},pending?'Activar y entrar':'Entrar al hogar')),
+    link('Usar otro enlace','family-access')];
 }
 function networkField(fieldData,profile){
   const [key,label,type,required,options]=fieldData;
@@ -401,13 +463,13 @@ function settings(){
       const blob=new Blob([JSON.stringify({version:1,exported:new Date().toISOString(),items},null,2)],{type:'application/json'});const a=h('a',{href:URL.createObjectURL(blob),download:'atdev-home.json'});a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
     }):null,
     demo?button('Borrar datos de prueba',()=>{if(confirm('¿Eliminar todos los datos de prueba de este navegador?')){items=[];localStorage.removeItem(localKey);render();message('Datos borrados.');}},'danger'):null,
-    h('h2',{},'Identidad'),p('AtDev Accounts administra tus credenciales. Home no almacena contraseñas.'),h('a',{href:'https://atdev-accounts.cristopheriguaran-7.workers.dev/',target:'_blank',rel:'noopener'},'Abrir AtDev Accounts'),h('h2',{},'Privacidad'),link('Cómo se utilizan los datos','privacy')];
+    h('h2',{},'Identidad'),familyProfile()?p('Usas un perfil familiar. Si olvidaste tu PIN o perdiste el enlace, pide al administrador que restablezca el acceso.'):[p('AtDev Accounts administra tus credenciales. Home no almacena contraseñas.'),h('a',{href:'https://atdev-accounts.cristopheriguaran-7.workers.dev/',target:'_blank',rel:'noopener'},'Abrir AtDev Accounts')],h('h2',{},'Privacidad'),link('Cómo se utilizan los datos','privacy')];
 }
 function information(page){
-  if(page==='help')return [...title('Guía de uso'),h('ol',{class:'summary-list'},h('li',{},'Inicia sesión con tu AtDev Account o prueba sin cuenta.'),h('li',{},'En Mi familia, crea un hogar o copia un código de invitación.'),h('li',{},'Invita a quienes quieras que compartan tus registros.'),h('li',{},'Usa el Organizador rápido para preparar listas, menús o muchos registros a la vez. En cada herramienta puedes editar y eliminar los registros.'),h('li',{},'El asistente necesita tu permiso y conexión. Puedes usarlo como invitado con cupo reducido o iniciar sesión con AtDev Accounts.')),
+  if(page==='help')return [...title('Guía de uso'),h('ol',{class:'summary-list'},h('li',{},'Inicia sesión con AtDev Accounts, un enlace familiar y PIN, o prueba sin cuenta.'),h('li',{},'En Mi familia, crea un hogar o copia un código de invitación.'),h('li',{},'En Mi familia, genera un enlace familiar privado. Tu invitado podrá elegir su nombre y PIN, sin correo ni cuenta de AtDev.'),h('li',{},'Usa el Organizador rápido para preparar listas, menús o muchos registros a la vez. En cada herramienta puedes editar y eliminar los registros.'),h('li',{},'El asistente necesita tu permiso y conexión. Puedes usarlo como invitado con cupo reducido o iniciar sesión con AtDev Accounts.')),
     h('h2',{},'Preguntas frecuentes'),h('h3',{},'¿Necesito instalar algo?'),p('No. Utiliza el navegador de tu celular o computador.'),h('h3',{},'¿Puedo administrar el router?'),p('La ficha privada permite anotar la dirección, el proveedor, la IP privada y mediciones de red; puede abrir el panel del router desde tu propia Wi-Fi. Puedes consultar los vecinos de tu red con el detector local opcional para Windows o Linux; no modifica equipos.'),h('h3',{},'¿Se pueden controlar luces?'),p('No todavía. Mi casa permite anotar aparatos, habitaciones y estados manuales.'),h('h3',{},'¿Puedo usarlo sin cuenta?'),p('Sí, en modo de prueba. Los datos quedan en el navegador, no se comparten.'),links(link('Mi familia','family','button'),link('Inicio','inicio','button'))];
-  if(page==='privacy')return [...title('Privacidad'),p('En modo de prueba los datos se almacenan localmente en el navegador. En modo con cuenta, los registros se guardan en el servicio Home y se comparten con los miembros autorizados del hogar.'),p('AtDev Accounts proporciona la identidad y el nombre de usuario mediante OAuth. Home conserva una sesión temporal y no guarda contraseñas ni tokens de acceso del proveedor.'),p('El asistente envía solo la consulta que escribes a Workers AI con tu autorización; no adjunta tus registros del hogar. No escribas datos privados. Las respuestas no se guardan en el servidor de Home. Los invitados tienen un contador diario con un identificador derivado de su conexión, no la IP original, para limitar el uso.'),p('La ficha de dirección y red es opcional y exclusiva del administrador. Se cifra en el servidor, no se adjunta a consultas de IA y no aparece en la exportación general. No se almacenan contraseñas Wi-Fi. Puedes borrar esa ficha y el informe de detección desde su página. El informe contiene solo IP privadas y estados observados, cifrados y visibles al administrador; nunca se adjunta a la IA.'),p('Evita guardar información sensible. La exportación crea un archivo en tu dispositivo. Un administrador puede quitar acceso a otros miembros. El borrado completo de datos de una cuenta requiere una operación administrativa; esta versión no tiene borrado automático de cuenta.')];
-  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Edición local PHP'),p('También puedes instalar una edición local con PHP y SQLite para usarla sin Internet. Mantiene registros independientes; la versión en línea conserva tus AtDev Accounts, familias e IA.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home/tree/feat/home-0.1.0/php',target:'_blank',rel:'noopener noreferrer'},'Guía de instalación PHP'),h('h2',{},'Código abierto'),p('Versión 0.5.1. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
+  if(page==='privacy')return [...title('Privacidad'),p('En modo de prueba los datos se almacenan localmente en el navegador. En modo con cuenta, los registros se guardan en el servicio Home y se comparten con los miembros autorizados del hogar.'),p('AtDev Accounts proporciona la identidad y el nombre de usuario mediante OAuth. Home conserva una sesión temporal y no guarda contraseñas ni tokens de acceso del proveedor.'),p('El asistente envía solo la consulta que escribes a Workers AI con tu autorización; no adjunta tus registros del hogar. No escribas datos privados. Las respuestas no se guardan en el servidor de Home. Los perfiles familiares usan un enlace privado y un PIN protegido, con sesiones de hasta siete días. Quien administra puede revocar o restablecer el acceso. Los invitados tienen un contador diario con un identificador derivado de su conexión, no la IP original, para limitar el uso.'),p('La ficha de dirección y red es opcional y exclusiva del administrador. Se cifra en el servidor, no se adjunta a consultas de IA y no aparece en la exportación general. No se almacenan contraseñas Wi-Fi. Puedes borrar esa ficha y el informe de detección desde su página. El informe contiene solo IP privadas y estados observados, cifrados y visibles al administrador; nunca se adjunta a la IA.'),p('Evita guardar información sensible. La exportación crea un archivo en tu dispositivo. Un administrador puede quitar acceso a otros miembros. El borrado completo de datos de una cuenta requiere una operación administrativa; esta versión no tiene borrado automático de cuenta.')];
+  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Edición local PHP'),p('También puedes instalar una edición local con PHP y SQLite para usarla sin Internet. Mantiene registros independientes; la versión en línea conserva tus AtDev Accounts, familias e IA.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home/tree/feat/home-0.1.0/php',target:'_blank',rel:'noopener noreferrer'},'Guía de instalación PHP'),h('h2',{},'Código abierto'),p('Versión 0.6.0. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
 }
 async function render(){
   const ticket=++rendered;
@@ -415,6 +477,7 @@ async function render(){
   let content;
   if(current==='inicio'||!current)content=intro();
   else if(['help','privacy','about'].includes(current))content=information(current);
+  else if(current==='family-access'||current.startsWith('family-access/')){try{content=await familyAccessPage(current);}catch(e){content=[...title('Acceso familiar'),p(e.message,'error')];}}
   else if(current==='family'){
     try{content=await familyPage();}catch(e){content=[...title('Mi familia'),p(e.message,'error')];}
   }else if(current==='settings')content=settings();
@@ -428,7 +491,7 @@ async function render(){
 }
 function navigate(){
   const route=location.hash.slice(1)||'inicio';
-  if(route!==current){clearOrganizer();editor=null;search='';month=todayMonth();lastNotice='';clearMessage();}
+  if(route!==current){clearOrganizer();editor=null;search='';month=todayMonth();lastNotice='';familyShare=null;clearMessage();}
   current=route;render();
 }
 window.addEventListener('hashchange',navigate);
