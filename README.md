@@ -2,7 +2,7 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.4.1
+## Versión 0.4.2
 
 Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
@@ -128,3 +128,7 @@ La [edición PHP](php/README.md) cuenta con una interfaz renderizada en servidor
 ## 0.4.1 — Asistente accesible sin cuenta
 
 El acceso de invitado se controla con `AI_GUEST_ENABLED=true`: hasta 2 consultas diarias por conexión y 6 para el conjunto de invitados (incluidas en el límite combinado de 30 por día UTC), con consentimiento. El contador utiliza un HMAC con clave derivada y rotación diaria; no registra IP originales ni texto de la consulta. La pantalla distingue conexión, sesión y habilitación del modelo. El inicio de sesión desde el asistente vuelve directamente a él. Los registros del hogar nunca se envían a Workers AI.
+
+## 0.4.2 — Compatibilidad de respuestas de Workers AI
+
+El servidor procesa tanto la respuesta clásica como el formato OpenAI de opciones de chat, incluso dentro del sobre JSON de la API. Los diagnósticos registran únicamente categorías de errores, sin el texto de la consulta ni la respuesta.

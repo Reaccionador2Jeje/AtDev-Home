@@ -230,3 +230,18 @@ test('guest assistant is opt-in, limited by pseudonym and shared quota without a
   DB.db.prepare('UPDATE ai_global SET count=30').run();
   assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}})).status,429);
 });
+test('assistant supports direct, OpenAI-compatible and nested Worker AI response formats',async()=>{
+  const {req,env}=await fixture();env.AI_ENABLED='true';
+  for(const response of [
+      {response:'Clásico'},
+      {choices:[{message:{content:'Chat moderno'}}]},
+      {result:{choices:[{message:{content:'Sobre JSON'}}]},success:true},
+      Response.json({choices:[{message:{content:'Respuesta HTTP'}}]})
+  ]){
+    env.AI={run:async()=>response};
+    const r=await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}});assert.equal(r.status,200);assert.ok((await r.json()).answer.length>0);
+  }
+  env.AI={run:async()=>({error:{message:'Private provider information'}})};
+  const err=await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}});
+  assert.equal(err.status,503);assert.ok(!(await err.json()).error.includes('Private provider information'));
+});

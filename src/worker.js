@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.4.1';
+const VERSION='0.4.2';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -114,6 +114,43 @@ async function guestFingerprint(req,env,day){
   const ip=/^[0-9a-fA-F:.]{1,45}$/.test(candidate)?candidate:'unknown';
   return b64(await crypto.subtle.sign('HMAC',key,encoder.encode(ip)));
 }
+// Workers AI may return the classic response field, OpenAI-compatible
+// choices, or an HTTP JSON envelope. Never stringify a provider error as chat.
+async function answerText(value){
+  if(value instanceof Response){
+    if(!value.ok)throw new Error('ai_http_'+value.status);
+    value=await value.json();
+  }
+  const extract=v=>{
+    if(typeof v==='string')return v.trim();
+    if(!v||typeof v!=='object'||v.success===false||v.error)return '';
+    const candidates=[v.response,v.output_text,v.generated_text,v.choices?.[0]?.message?.content,v.choices?.[0]?.text];
+    for(const candidate of candidates){
+      if(typeof candidate==='string'&&candidate.trim())return candidate.trim();
+      if(Array.isArray(candidate)){
+        const text=candidate.filter(x=>x?.type==='text'&&typeof x.text==='string').map(x=>x.text).join(' ').trim();
+        if(text)return text;
+      }
+    }
+    return '';
+  };
+  const answer=extract(value)||extract(value?.result);
+  if(answer)return answer;
+  // Record only format signals, never the provider payload or family query.
+  const shape=['response','result','choices','output_text','generated_text','error','success'].filter(k=>value&&typeof value==='object'&&Object.hasOwn(value,k)).join('-');
+  throw new Error('ai_empty_'+(shape||typeof value));
+}
+function aiFailureCode(error,env){
+  if(typeof env.AI?.run!=='function')return 'binding';
+  const message=String(error?.message||'');
+  if(/^ai_(empty|http)_[a-zA-Z0-9_-]{1,100}$/.test(message))return message;
+  const code=String(error?.code||message.match(/\b(?:error|code)[: =]+(\d{3,5})\b/i)?.[1]||'');
+  if(/^\d{3,5}$/.test(code))return 'provider-'+code;
+  if(/deprecated|model not found|unsupported model/i.test(message))return 'model';
+  if(/quota|limit|capacity|429/i.test(message))return 'quota';
+  if(/unauthori[sz]ed|forbidden|permission|401|403/i.test(message))return 'permission';
+  return ['TypeError','AbortError','AiError','InferenceUpstreamError','Error'].includes(error?.name)?error.name:'provider';
+}
 async function ai(req,env,user){
   if(!aiEnabled(env))fail(503,'El asistente de IA aún no está habilitado.');
   if(!user&&!guestEnabled(req,env))fail(401,'Inicia sesión con AtDev Accounts.');
@@ -140,10 +177,10 @@ async function ai(req,env,user){
   const global=await one(env,'INSERT INTO ai_global VALUES(?,1) ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count<30 RETURNING count',day);
   if(!global)fail(429,'El asistente alcanzó su límite diario. Intenta mañana.');
   try{
-    const result=await env.AI.run(env.AI_MODEL||'@cf/meta/llama-3.1-8b-instruct',{messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No pidas dirección, identidad, contraseñas ni datos privados. No afirmes controlar dispositivos ni realizar cambios. No des contenido sexual explícito, instrucciones peligrosas ni consejos médicos, legales o financieros personalizados. Ante urgencias recomienda ayuda de un adulto de confianza o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:user?512:384});
-    if(typeof result?.response!=='string'||!result.response.trim())throw Error('Empty AI reply');
-    return json({answer:result.response,mode:user?'account':'guest'});
-  }catch{console.error(JSON.stringify({event:'home_ai_provider_failed'}));fail(503,'El proveedor de IA no pudo responder ahora. Tu pregunta no quedó guardada en Home. Inténtalo más tarde.');}
+    const result=await env.AI.run(env.AI_MODEL||'@cf/meta/llama-3.1-8b-instruct',{messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No pidas dirección, identidad, contraseñas ni datos privados. No afirmes controlar dispositivos ni realizar cambios. No des contenido sexual explícito, instrucciones peligrosas ni consejos médicos, legales o financieros personalizados. Ante urgencias recomienda ayuda de un adulto de confianza o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:user?512:384,stream:false});
+    const answer=await answerText(result);
+    return json({answer,mode:user?'account':'guest'});
+  }catch(error){const code=aiFailureCode(error,env);console.error(JSON.stringify({event:'home_ai_provider_failed',code}));fail(503,'El proveedor de IA no pudo responder ahora ('+code+'). Inténtalo más tarde.');}
 }
 async function privateKey(env){
   try{
