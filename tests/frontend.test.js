@@ -66,6 +66,9 @@ test('authenticated family forms create, rename and join households; AI form ren
     assert.equal(ask.elements.namedItem('prompt').attrs.required,'');
     assert.equal(ask.elements.namedItem('consent').attrs.required,'');
     assert.ok(!view.textContent.includes('required is not defined'));
+    ask.elements.namedItem('prompt').value='Hola';ask.elements.namedItem('consent').checked=true;
+    await ask.events.submit({preventDefault(){},currentTarget:ask});
+    await until(()=>view.textContent.includes('Respuesta de prueba'),'reply rendered');
     globalThis.location.hash='#network';events.hashchange();
     const scan=await until(()=>findForm('Importar lista'),'device import');
     assert.equal(scan.elements.namedItem('scan').attrs.required,'');
@@ -75,4 +78,31 @@ test('authenticated family forms create, rename and join households; AI form ren
   }finally{
     for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}
   }
+});
+
+test('guest assistant renders form and sends a question without account',async()=>{
+  const nodes=Object.fromEntries(['#view','#notices','#account','#tools'].map(id=>[id,new FakeNode('div')]));
+  const original={document:globalThis.document,Node:globalThis.Node,window:globalThis.window,location:globalThis.location,fetch:globalThis.fetch};
+  globalThis.Node=FakeNode;
+  globalThis.document={querySelector:s=>nodes[s],querySelectorAll:()=>[],createElement:t=>new FakeNode(t),createTextNode:t=>new FakeNode('',t)};
+  globalThis.window={addEventListener(){}};
+  globalThis.location={hash:'#assistant',search:'',pathname:'/'};
+  globalThis.fetch=async(path,opt={})=>{
+    if(path==='/api/session')return Response.json({user:null,accountsConfigured:true,aiEnabled:true,aiGuestEnabled:true,homes:[]});
+    if(path==='/api/assistant'){
+      const data=JSON.parse(opt.body);assert.equal(data.prompt,'Organiza mis tareas');assert.equal(data.consent,true);
+      return Response.json({answer:'Prueba una lista.',mode:'guest'});
+    }
+    throw Error('Unexpected request '+path);
+  };
+  try{
+    await import('../public/app.js?guest-regression');
+    const view=nodes['#view'];
+    const ask=await until(()=>view.all(n=>n.tagName==='FORM'&&n.textContent.includes('Enviar pregunta'))[0],'guest assistant form');
+    assert.ok(view.textContent.includes('modo invitado'));
+    ask.elements.namedItem('prompt').value='Organiza mis tareas';ask.elements.namedItem('consent').checked=true;
+    await ask.events.submit({preventDefault(){},currentTarget:ask});
+    assert.ok(view.textContent.includes('Prueba una lista.'));
+    assert.ok(!view.textContent.includes('no está disponible'));
+  }finally{for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}}
 });

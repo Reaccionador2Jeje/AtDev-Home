@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.4.0';
+const VERSION='0.4.1';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -65,14 +65,16 @@ export async function verifyIdToken(token,keys,expected,at=now()){
   return claims;
 }
 async function login(req,env){
-  if(!env.DB||!configured(req,env))return redirect('/?auth_error=configuration#inicio');
+  const next=new URL(req.url).searchParams.get('next')==='assistant'?'assistant':'panel';
+  if(!env.DB||!configured(req,env))return redirect('/?auth_error=configuration#'+(next==='assistant'?next:'inicio'));
   const state=random(), browser=random(), verifier=random(), nonce=random();
   await env.DB.batch([query(env,'DELETE FROM oauth_attempts WHERE expires_at<=?',now()),query(env,'DELETE FROM sessions WHERE expires_at<=?',now()),query(env,'INSERT INTO oauth_attempts VALUES(?,?,?,?,?)',await hash(state),await hash(browser),verifier,nonce,now()+600)]);
   const params=new URLSearchParams({client_id:env.ACCOUNTS_CLIENT_ID,redirect_uri:origin(req)+'/auth/callback',response_type:'code',scope:'openid profile',state,nonce,code_challenge:await hash(verifier),code_challenge_method:'S256'});
-  return redirect(issuer(env)+'/oauth/authorize?'+params,[setCookie(req,'home_oauth',browser,600)]);
+  return redirect(issuer(env)+'/oauth/authorize?'+params,[setCookie(req,'home_oauth',browser,600),setCookie(req,'home_oauth_next',next,600)]);
 }
 async function callback(req,env){
-  const clear=setCookie(req,'home_oauth','',0);
+  const clear=[setCookie(req,'home_oauth','',0),setCookie(req,'home_oauth_next','',0)];
+  const next=cookie(req,'home_oauth_next')==='assistant'?'assistant':'panel';
   try{
     if(!configured(req,env)||!env.DB)throw Error('Not configured');
     const p=new URL(req.url).searchParams,state=p.get('state'),browser=cookie(req,'home_oauth');
@@ -93,27 +95,55 @@ async function callback(req,env){
     const statements=[query(env,'INSERT INTO users VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name',userId,name,now()),query(env,'INSERT INTO sessions VALUES(?,?,?)',await hash(token),userId,now()+ttl)];
     if(old)statements.push(query(env,'DELETE FROM sessions WHERE token_hash=?',await hash(old)));
     await env.DB.batch(statements);
-    return redirect('/#panel',[clear,setCookie(req,'home_session',token,ttl)]);
-  }catch{return redirect('/?auth_error=login#inicio',[clear]);}
+    return redirect('/#'+next,[...clear,setCookie(req,'home_session',token,ttl)]);
+  }catch{return redirect('/?auth_error=login#'+(next==='assistant'?next:'inicio'),clear);}
 }
 async function homes(env,user){
   return all(env,'SELECT h.id,h.name,m.role FROM homes h JOIN memberships m ON h.id=m.home_id WHERE m.user_id=? ORDER BY h.created_at',user.id);
 }
+const aiEnabled=env=>env.AI_ENABLED==='true'&&!!env.AI&&!!env.DB;
+const guestEnabled=(req,env)=>aiEnabled(env)&&env.AI_GUEST_ENABLED==='true'&&configured(req,env)&&typeof env.HOME_PRIVATE_KEY==='string'&&env.HOME_PRIVATE_KEY.length===43;
+async function guestFingerprint(req,env,day){
+  // Domain-separated daily pseudonym. Never store an IP or forward it to the model.
+  let key;try{
+    const raw=from64(env.HOME_PRIVATE_KEY||'');if(raw.length!==32)throw Error('bad key');
+    const root=await crypto.subtle.importKey('raw',raw,'HKDF',false,['deriveKey']);
+    key=await crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:encoder.encode('AtDev Home guest AI counter v1'),info:encoder.encode(day)},root,{name:'HMAC',hash:'SHA-256',length:256},false,['sign']);
+  }catch{fail(503,'El acceso de invitado no está disponible.');}
+  const candidate=req.headers.get('CF-Connecting-IP')||'';
+  const ip=/^[0-9a-fA-F:.]{1,45}$/.test(candidate)?candidate:'unknown';
+  return b64(await crypto.subtle.sign('HMAC',key,encoder.encode(ip)));
+}
 async function ai(req,env,user){
-  if(env.AI_ENABLED!=='true'||!env.AI)fail(503,'El asistente de IA aún no está habilitado.');
-  const {prompt,consent}=await body(req);
-  if(consent!==true||typeof prompt!=='string'||!prompt.trim()||prompt.length>2000)fail(400,'Escribe una pregunta de hasta 2.000 caracteres y acepta enviarla al servicio de IA.');
+  if(!aiEnabled(env))fail(503,'El asistente de IA aún no está habilitado.');
+  if(!user&&!guestEnabled(req,env))fail(401,'Inicia sesión con AtDev Accounts.');
+  const {prompt,consent}=await body(req),max=user?2000:1500;
+  if(consent!==true||typeof prompt!=='string'||!prompt.trim()||prompt.length>max)fail(400,'Escribe una pregunta de hasta '+max+' caracteres y acepta enviarla al servicio de IA.');
   const day=new Date().toISOString().slice(0,10);
-  // Both counters are atomic; denied requests may consume a personal slot, never extra inference.
-  const personal=await one(env,'INSERT INTO ai_usage VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET count=count+1 WHERE count<10 RETURNING count',user.id,day);
-  if(!personal)fail(429,'Alcanzaste el límite diario de preguntas.');
+  // Check the shared ceiling first; atomic reservation below protects concurrent requests.
+  const total=await one(env,'SELECT count FROM ai_global WHERE day=?',day);
+  if(total?.count>=30)fail(429,'El asistente alcanzó su límite diario. Intenta mañana.');
+  if(user){
+    const personal=await one(env,'INSERT INTO ai_usage VALUES(?,?,1) ON CONFLICT(user_id,day) DO UPDATE SET count=count+1 WHERE count<10 RETURNING count',user.id,day);
+    if(!personal)fail(429,'Alcanzaste el límite diario de preguntas de tu cuenta.');
+  }else{
+    const guests=await one(env,"SELECT count FROM ai_guest_usage WHERE day=? AND visitor='global'",day);
+    if(guests?.count>=6)fail(429,'El cupo de invitados de hoy se agotó. Entra con AtDev Accounts.');
+    const visitor=await guestFingerprint(req,env,day);
+    await run(env,'DELETE FROM ai_guest_usage WHERE day<?',day);
+    const personal=await one(env,'INSERT INTO ai_guest_usage VALUES(?,?,1) ON CONFLICT(day,visitor) DO UPDATE SET count=count+1 WHERE count<2 RETURNING count',day,visitor);
+    if(!personal)fail(429,'Alcanzaste las 2 preguntas de invitado de hoy para tu conexión. Entra con AtDev Accounts.');
+    const guestsReserved=await one(env,"INSERT INTO ai_guest_usage VALUES(?,'global',1) ON CONFLICT(day,visitor) DO UPDATE SET count=count+1 WHERE count<6 RETURNING count",day);
+    if(!guestsReserved)fail(429,'El cupo de invitados de hoy se agotó. Entra con AtDev Accounts.');
+  }
+  // Atomic shared counter; denied or failed attempts may consume a slot, but never extra inference.
   const global=await one(env,'INSERT INTO ai_global VALUES(?,1) ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count<30 RETURNING count',day);
   if(!global)fail(429,'El asistente alcanzó su límite diario. Intenta mañana.');
   try{
-    const result=await env.AI.run(env.AI_MODEL||'@cf/meta/llama-3.1-8b-instruct',{messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores, sin pedir datos privados. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No afirmes controlar dispositivos ni realizar cambios. No des consejos médicos, legales, financieros personalizados ni instrucciones peligrosas. Ante urgencias recomienda ayuda de un adulto o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:512});
+    const result=await env.AI.run(env.AI_MODEL||'@cf/meta/llama-3.1-8b-instruct',{messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No pidas dirección, identidad, contraseñas ni datos privados. No afirmes controlar dispositivos ni realizar cambios. No des contenido sexual explícito, instrucciones peligrosas ni consejos médicos, legales o financieros personalizados. Ante urgencias recomienda ayuda de un adulto de confianza o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:user?512:384});
     if(typeof result?.response!=='string'||!result.response.trim())throw Error('Empty AI reply');
-    return json({answer:result.response});
-  }catch{fail(503,'El asistente no pudo responder. Inténtalo más tarde.');}
+    return json({answer:result.response,mode:user?'account':'guest'});
+  }catch{console.error(JSON.stringify({event:'home_ai_provider_failed'}));fail(503,'El proveedor de IA no pudo responder ahora. Tu pregunta no quedó guardada en Home. Inténtalo más tarde.');}
 }
 async function privateKey(env){
   try{
@@ -157,19 +187,20 @@ async function privateProfile(req,env,user,home,scan=false){
 }
 async function api(req,env,path){
   const method=req.method;
-  if(path==='/api/health'&&method==='GET')return json({ok:true,version:VERSION,accountsConfigured:configured(req,env),databaseBound:!!env.DB,aiEnabled:env.AI_ENABLED==='true'&&!!env.AI,privateProfileConfigured:typeof env.HOME_PRIVATE_KEY==='string'&&env.HOME_PRIVATE_KEY.length===43});
+  if(path==='/api/health'&&method==='GET')return json({ok:true,version:VERSION,accountsConfigured:configured(req,env),databaseBound:!!env.DB,aiEnabled:aiEnabled(env),aiGuestEnabled:guestEnabled(req,env),privateProfileConfigured:typeof env.HOME_PRIVATE_KEY==='string'&&env.HOME_PRIVATE_KEY.length===43});
   if(!['GET','POST','PATCH','DELETE'].includes(method))fail(405,'Método no permitido.');
   if(method!=='GET')requireSameOrigin(req);
   if(path==='/api/session'&&method==='GET'){
     const user=await session(req,env);
-    return json({user,accountsConfigured:configured(req,env)&&!!env.DB,aiEnabled:env.AI_ENABLED==='true'&&!!env.AI,homes:user?await homes(env,user):[]});
+    return json({user,accountsConfigured:configured(req,env)&&!!env.DB,aiEnabled:aiEnabled(env),aiGuestEnabled:guestEnabled(req,env),homes:user?await homes(env,user):[]});
   }
   if(path==='/api/logout'&&method==='POST'){
     const token=cookie(req,'home_session');if(token&&env.DB)await run(env,'DELETE FROM sessions WHERE token_hash=?',await hash(token));
     return new Response(JSON.stringify({ok:true}),{headers:{...headers,'Content-Type':'application/json','Set-Cookie':setCookie(req,'home_session','',0)}});
   }
-  const user=await session(req,env);if(!user)fail(401,'Inicia sesión con AtDev Accounts.');
+  const user=await session(req,env);
   if(path==='/api/assistant'&&method==='POST')return ai(req,env,user);
+  if(!user)fail(401,'Inicia sesión con AtDev Accounts.');
   if(path==='/api/homes'&&method==='GET')return json(await homes(env,user));
   if(path==='/api/homes'&&method==='POST'){
     const {name}=await body(req),id=crypto.randomUUID();

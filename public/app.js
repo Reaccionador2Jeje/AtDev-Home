@@ -21,15 +21,16 @@ const toolbar=(...children)=>h('div',{class:'toolbar'},children);
 const links=(...children)=>h('div',{class:'links'},children);
 const todayMonth=()=>today().slice(0,7);
 const localKey='atdev-home-demo-v1';
-let user=null, homes=[], active='', items=[], demo=false, available=false, aiEnabled=false, online=false;
+let user=null, homes=[], active='', items=[], demo=false, available=false, aiEnabled=false, aiGuestEnabled=false, online=false;
 let current='', busy=false, editor=null, search='', month=todayMonth(), chat=[], rendered=0, lastNotice='';
+let assistantBusy=false,assistantDraft='',assistantConsent=false,assistantError='';
 function message(text,error=false){notices.replaceChildren(h('div',{class:error?'error':'status',role:error?'alert':'status'},text));}
 function clearMessage(){notices.replaceChildren();}
 async function api(path,method='GET',data){
   let response;
   try{response=await fetch('/api'+path,{method,credentials:'same-origin',headers:data!==undefined?{'Content-Type':'application/json'}:{},body:data===undefined?undefined:JSON.stringify(data)});}catch{throw Error('No se pudo conectar al servicio.');}
   let result;try{result=await response.json();}catch{throw Error('El servicio todavía no está disponible.');}
-  if(!response.ok)throw Error(result.error||'No se pudo completar la operación.');
+  if(!response.ok){const e=Error(result.error||'No se pudo completar la operación.');e.status=response.status;throw e;}
   return result;
 }
 const demoId=()=>crypto.randomUUID();
@@ -39,7 +40,7 @@ function loadDemo(){
 function saveDemo(){localStorage.setItem(localKey,JSON.stringify(items));}
 function account(){
   const bar=$('#account');bar.replaceChildren();
-  if(user){bar.append(h('span',{},user.name),button('Cerrar sesión',()=>perform(async()=>{await api('/logout','POST',{});user=null;homes=[];active='';items=[];chat=[];location.hash='inicio';},'Sesión cerrada.')));}
+  if(user){bar.append(h('span',{},user.name),button('Cerrar sesión',()=>perform(async()=>{await api('/logout','POST',{});user=null;homes=[];active='';items=[];chat=[];assistantDraft='';assistantConsent=false;assistantError='';location.hash='inicio';},'Sesión cerrada.')));}
   else if(demo){bar.append(h('span',{},'Modo de prueba'),button('Salir',()=>{demo=false;items=[];active='';location.hash='inicio';account();render();}));}
   else bar.append(h('a',{href:'/auth/login'},'Entrar con AtDev Accounts'));
 }
@@ -292,17 +293,45 @@ async function networkPage(){
     h('h2',{},'Revisión de seguridad'),h('ul',{class:'summary-list'},h('li',{},'Comprueba que el router utilice WPA2 o WPA3.'),h('li',{},'Mantén actualizado su firmware mediante el fabricante o proveedor.'),h('li',{},'No actives administración remota desde Internet ni compartas credenciales.'),h('li',{},'Consulta los cambios de configuración con el propietario de la red.'))
   ];
 }
+async function refreshAssistant(){
+  try{
+    const state=await api('/session');online=true;available=state.accountsConfigured;aiEnabled=state.aiEnabled;aiGuestEnabled=state.aiGuestEnabled===true;
+    if(!demo){
+      if(user&&!state.user){items=[];active='';homes=[];chat=[];}
+      user=state.user;homes=state.homes;
+      if(!homes.some(h=>h.id===active))active=homes[0]?.id||'';
+    }
+    assistantError='';
+  }catch{online=false;assistantError='No se pudo consultar el estado de la IA. Comprueba la conexión.';}
+  await render();
+}
 function assistantPage(){
-  const conversation=h('div',{class:'conversation','aria-live':'polite'},chat.length?chat.map(m=>h('div',{class:'message'},h('b',{},m.role),p(m.text))):p('Hola. ¿En qué te puedo ayudar?','muted'));
-  const ready=Boolean(user&&aiEnabled);
+  const ready=online&&aiEnabled&&Boolean(user||aiGuestEnabled),guest=!user;
+  const conversation=h('div',{class:'conversation','aria-live':'polite'},chat.length?chat.map(m=>h('div',{class:'message'},h('b',{},m.role),p(m.text))):p('Escribe una pregunta para comenzar.','muted'));
+  const loginLink=h('a',{class:'button'+(!ready?' primary':''),href:'/auth/login?next=assistant'},'Entrar con AtDev Accounts');
+  const status=!online?'No se pudo conectar con el servicio de IA.':!aiEnabled?'El servidor informa que la IA está desactivada.':!ready?'IA activa. Inicia sesión con AtDev Accounts para utilizarla.':guest?'IA activa · modo invitado (2 preguntas diarias por conexión; cupo de invitados compartido).':'IA activa · AtDev Accounts (10 preguntas diarias por cuenta).';
   return [...title('Asistente de AtDev Home','Pregúntale sobre organización, cocina, tareas escolares y temas cotidianos.'),
-    !ready?p(demo?'El modo de prueba no envía consultas a una IA. Entra con Accounts para usarla cuando esté habilitada.':'El asistente no está disponible en esta sesión. Debe habilitarse en el servidor.','notice'):null,
-    conversation,ready?h('form',{class:'form',onsubmit:e=>{e.preventDefault();const form=e.currentTarget,question=form.elements.prompt.value.trim(),consent=form.elements.consent.checked;if(!question||!consent)return;
-      perform(async()=>{chat.push({role:'Tú',text:question});await render();const res=await api('/assistant','POST',{prompt:question,consent});chat.push({role:'Asistente',text:res.answer});await render();},null);
-    }},h('label',{for:'question'},'Tu pregunta'),h('textarea',{id:'question',name:'prompt',required:true,maxlength:2000,placeholder:'¿Cómo organizamos los deberes de esta semana?'}),
-    h('label',{class:'check-label'},h('input',{type:'checkbox',name:'consent',required:true}),'Acepto enviar esta pregunta a Workers AI (Cloudflare).'),
-    p('No incluyas contraseñas, datos de salud, información bancaria ni información privada de tu familia. La IA puede equivocarse. Límite: 10 preguntas diarias por cuenta y 30 para todo el servicio.','muted'),h('div',{class:'form-actions'},h('button',{type:'submit',class:'primary'},'Enviar pregunta'),button('Borrar conversación',()=>{chat=[];render();})))
-    :!user?enter():null];
+    p(status,ready?'status':'notice'),
+    links(guest&&available?loginLink:null,button('Comprobar conexión',refreshAssistant)),
+    assistantError?p(assistantError,'error'):null,
+    conversation,ready?h('form',{class:'form',onsubmit:async e=>{
+      e.preventDefault();if(assistantBusy)return;
+      const form=e.currentTarget,question=form.elements.namedItem('prompt').value.trim(),consent=form.elements.namedItem('consent').checked;
+      if(!question||!consent)return;
+      assistantDraft=question;assistantConsent=true;assistantBusy=true;assistantError='';await render();
+      try{
+        const res=await api('/assistant','POST',{prompt:question,consent});
+        chat.push({role:'Tú',text:question},{role:'Asistente',text:res.answer});assistantDraft='';assistantConsent=false;
+        if(res.mode==='guest'&&user){user=null;homes=[];active='';items=[];}
+      }catch(e){
+        if(e.status===401){await refreshAssistant();assistantError='Tu sesión caducó. Inicia sesión o utiliza el modo invitado.';}
+        else assistantError=e.message||'No se pudo responder.';
+      }finally{assistantBusy=false;await render();}
+    }},h('label',{for:'question'},'Tu pregunta'),
+    h('textarea',{id:'question',name:'prompt',value:assistantDraft,required:true,maxlength:guest?1500:2000,disabled:assistantBusy,placeholder:'¿Cómo organizamos los deberes de esta semana?',oninput:e=>{assistantDraft=e.target.value;}}),
+    h('label',{class:'check-label'},h('input',{type:'checkbox',name:'consent',required:true,checked:assistantConsent,disabled:assistantBusy,onchange:e=>{assistantConsent=e.target.checked;}}),'Acepto enviar esta pregunta a Workers AI (Cloudflare).'),
+    p('No incluyas contraseñas, datos de salud, información bancaria ni información privada de tu familia. La IA puede equivocarse.','muted'),
+    h('div',{class:'form-actions'},h('button',{type:'submit',class:'primary',disabled:assistantBusy},assistantBusy?'Consultando IA…':'Enviar pregunta'),h('button',{type:'button',disabled:assistantBusy,onclick:()=>{chat=[];assistantDraft='';assistantConsent=false;assistantError='';render();}},'Borrar conversación'))):null];
 }
 function settings(){
   return [...title('Configuración','Controla tus datos y tu sesión.'),
@@ -314,10 +343,10 @@ function settings(){
     h('h2',{},'Identidad'),p('AtDev Accounts administra tus credenciales. Home no almacena contraseñas.'),h('a',{href:'https://atdev-accounts.onrender.com/',target:'_blank',rel:'noopener'},'Abrir AtDev Accounts'),h('h2',{},'Privacidad'),link('Cómo se utilizan los datos','privacy')];
 }
 function information(page){
-  if(page==='help')return [...title('Guía de uso'),h('ol',{class:'summary-list'},h('li',{},'Inicia sesión con tu AtDev Account o prueba sin cuenta.'),h('li',{},'En Mi familia, crea un hogar o copia un código de invitación.'),h('li',{},'Invita a quienes quieras que compartan tus registros.'),h('li',{},'En cada herramienta, usa Añadir, Editar y Eliminar. Puedes actualizar los datos para ver cambios de otros familiares.'),h('li',{},'El asistente necesita una cuenta, tu permiso y un servidor configurado.')),
+  if(page==='help')return [...title('Guía de uso'),h('ol',{class:'summary-list'},h('li',{},'Inicia sesión con tu AtDev Account o prueba sin cuenta.'),h('li',{},'En Mi familia, crea un hogar o copia un código de invitación.'),h('li',{},'Invita a quienes quieras que compartan tus registros.'),h('li',{},'En cada herramienta, usa Añadir, Editar y Eliminar. Puedes actualizar los datos para ver cambios de otros familiares.'),h('li',{},'El asistente necesita tu permiso y conexión. Puedes usarlo como invitado con cupo reducido o iniciar sesión con AtDev Accounts.')),
     h('h2',{},'Preguntas frecuentes'),h('h3',{},'¿Necesito instalar algo?'),p('No. Utiliza el navegador de tu celular o computador.'),h('h3',{},'¿Puedo administrar el router?'),p('La ficha privada permite anotar la dirección, el proveedor, la IP privada y mediciones de red; puede abrir el panel del router desde tu propia Wi-Fi. Puedes consultar los vecinos de tu red con el detector local opcional para Windows o Linux; no modifica equipos.'),h('h3',{},'¿Se pueden controlar luces?'),p('No todavía. Mi casa permite anotar aparatos, habitaciones y estados manuales.'),h('h3',{},'¿Puedo usarlo sin cuenta?'),p('Sí, en modo de prueba. Los datos quedan en el navegador, no se comparten.'),links(link('Mi familia','family','button'),link('Inicio','inicio','button'))];
-  if(page==='privacy')return [...title('Privacidad'),p('En modo de prueba los datos se almacenan localmente en el navegador. En modo con cuenta, los registros se guardan en el servicio Home y se comparten con los miembros autorizados del hogar.'),p('AtDev Accounts proporciona la identidad y el nombre de usuario mediante OAuth. Home conserva una sesión temporal y no guarda contraseñas ni tokens de acceso del proveedor.'),p('El asistente envía solo la consulta que escribes a Workers AI con tu autorización; no adjunta tus registros del hogar. No escribas datos privados. Las respuestas no se guardan en el servidor de Home.'),p('La ficha de dirección y red es opcional y exclusiva del administrador. Se cifra en el servidor, no se adjunta a consultas de IA y no aparece en la exportación general. No se almacenan contraseñas Wi-Fi. Puedes borrar esa ficha y el informe de detección desde su página. El informe contiene solo IP privadas y estados observados, cifrados y visibles al administrador; nunca se adjunta a la IA.'),p('Evita guardar información sensible. La exportación crea un archivo en tu dispositivo. Un administrador puede quitar acceso a otros miembros. El borrado completo de datos de una cuenta requiere una operación administrativa; esta versión no tiene borrado automático de cuenta.')];
-  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Edición local PHP'),p('También puedes instalar una edición local con PHP y SQLite para usarla sin Internet. Mantiene registros independientes; la versión en línea conserva tus AtDev Accounts, familias e IA.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home/tree/feat/home-0.1.0/php',target:'_blank',rel:'noopener noreferrer'},'Guía de instalación PHP'),h('h2',{},'Código abierto'),p('Versión 0.4.0. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
+  if(page==='privacy')return [...title('Privacidad'),p('En modo de prueba los datos se almacenan localmente en el navegador. En modo con cuenta, los registros se guardan en el servicio Home y se comparten con los miembros autorizados del hogar.'),p('AtDev Accounts proporciona la identidad y el nombre de usuario mediante OAuth. Home conserva una sesión temporal y no guarda contraseñas ni tokens de acceso del proveedor.'),p('El asistente envía solo la consulta que escribes a Workers AI con tu autorización; no adjunta tus registros del hogar. No escribas datos privados. Las respuestas no se guardan en el servidor de Home. Los invitados tienen un contador diario con un identificador derivado de su conexión, no la IP original, para limitar el uso.'),p('La ficha de dirección y red es opcional y exclusiva del administrador. Se cifra en el servidor, no se adjunta a consultas de IA y no aparece en la exportación general. No se almacenan contraseñas Wi-Fi. Puedes borrar esa ficha y el informe de detección desde su página. El informe contiene solo IP privadas y estados observados, cifrados y visibles al administrador; nunca se adjunta a la IA.'),p('Evita guardar información sensible. La exportación crea un archivo en tu dispositivo. Un administrador puede quitar acceso a otros miembros. El borrado completo de datos de una cuenta requiere una operación administrativa; esta versión no tiene borrado automático de cuenta.')];
+  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Edición local PHP'),p('También puedes instalar una edición local con PHP y SQLite para usarla sin Internet. Mantiene registros independientes; la versión en línea conserva tus AtDev Accounts, familias e IA.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home/tree/feat/home-0.1.0/php',target:'_blank',rel:'noopener noreferrer'},'Guía de instalación PHP'),h('h2',{},'Código abierto'),p('Versión 0.4.1. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
 }
 async function render(){
   const ticket=++rendered;
@@ -343,7 +372,9 @@ function navigate(){
 }
 window.addEventListener('hashchange',navigate);
 (async()=>{
-  try{const data=await api('/session');online=true;user=data.user;available=data.accountsConfigured;aiEnabled=data.aiEnabled;homes=data.homes;active=homes[0]?.id||'';await reload();}catch{online=false;user=null;items=[];}
+  try{const data=await api('/session');online=true;user=data.user;available=data.accountsConfigured;aiEnabled=data.aiEnabled;aiGuestEnabled=data.aiGuestEnabled===true;homes=data.homes;active=homes[0]?.id||'';}catch{online=false;user=null;items=[];}
+  // A failure loading household records must not disable the independent assistant.
+  if(online&&user&&active){try{await reload();}catch{items=[];}}
   navigate();
   const err=new URLSearchParams(location.search).get('auth_error');
   if(err){message(err==='configuration'?'Todavía hay que registrar AtDev Home en AtDev Accounts.':'No se pudo iniciar sesión. Comprueba que el cliente OAuth esté registrado e inténtalo de nuevo.',true);history.replaceState(null,'',location.pathname+location.hash);}

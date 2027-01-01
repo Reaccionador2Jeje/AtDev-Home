@@ -2,7 +2,7 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.4.0
+## Versión 0.4.1
 
 Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
@@ -69,7 +69,7 @@ npm run check
 npm test
 ```
 
-Las pruebas usan SQLite de Node como sustituto local de la interfaz D1 y cubren validación, autorización, invitaciones, conflictos, límites de IA, firma OIDC, callback completo simulado, validación de IP privada, cifrado y permisos de la ficha. GitHub Actions también ejecuta una prueba de navegador con Chromium para el sitio local. Se comprobó el endpoint /api/health y la redirección de OAuth al portal real. La prueba con un usuario real requiere que la persona inicie sesión; no se utilizaron credenciales de prueba en producción. Workers AI permanece deshabilitado.
+Las pruebas usan SQLite de Node como sustituto local de la interfaz D1 y cubren validación, autorización, invitaciones, conflictos, límites de IA, firma OIDC, callback completo simulado, validación de IP privada, cifrado y permisos de la ficha. GitHub Actions también ejecuta una prueba de navegador con Chromium para el sitio local. Se comprobó el endpoint /api/health y la redirección de OAuth al portal real. La prueba con un usuario real requiere que la persona inicie sesión; no se utilizaron credenciales de prueba en producción. Workers AI está habilitado.
 
 ## Estructura
 
@@ -124,3 +124,7 @@ consulta al administrador del equipo en vez de desactivar la protección.
 ## 0.4.0 — Edición híbrida PHP
 
 La [edición PHP](php/README.md) cuenta con una interfaz renderizada en servidor, almacenamiento SQLite local cifrado, nueve módulos, importación y exportación y detección importada. Conserva el despliegue Cloudflare tal como está: Accounts, D1 y Workers AI continúan siendo los servicios en línea. El almacenamiento PHP es independiente y no se sincroniza automáticamente.
+
+## 0.4.1 — Asistente accesible sin cuenta
+
+El acceso de invitado se controla con `AI_GUEST_ENABLED=true`: hasta 2 consultas diarias por conexión y 6 para el conjunto de invitados (incluidas en el límite combinado de 30 por día UTC), con consentimiento. El contador utiliza un HMAC con clave derivada y rotación diaria; no registra IP originales ni texto de la consulta. La pantalla distingue conexión, sesión y habilitación del modelo. El inicio de sesión desde el asistente vuelve directamente a él. Los registros del hogar nunca se envían a Workers AI.

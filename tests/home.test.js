@@ -12,6 +12,7 @@ function database(){
   db.exec(readFileSync(new URL('../migrations/0001_home.sql',import.meta.url),'utf8'));
   db.exec(readFileSync(new URL('../migrations/0002_private_home.sql',import.meta.url),'utf8'));
   db.exec(readFileSync(new URL('../migrations/0003_home_scan.sql',import.meta.url),'utf8'));
+  db.exec(readFileSync(new URL('../migrations/0004_ai_guests.sql',import.meta.url),'utf8'));
   function prepare(sql){
     return {bind(...args){
       const statement=db.prepare(sql);
@@ -27,8 +28,8 @@ async function fixture(){
     DB.db.prepare('INSERT INTO users VALUES(?,?,?)').run('user-'+i,'Persona '+i,1);
     DB.db.prepare('INSERT INTO sessions VALUES(?,?,?)').run(await hash(tokens[i]),'user-'+i,Math.floor(Date.now()/1000)+3600);
   }
-  async function req(path,{token=owner,method='GET',body,origin=base}={}){
-    return worker.fetch(new Request(base+path,{method,headers:{Origin:origin,Cookie:'home_session='+token,...(body!==undefined?{'Content-Type':'application/json'}:{})},body:body===undefined?undefined:JSON.stringify(body)}),env);
+  async function req(path,{token=owner,method='GET',body,origin=base,ip='192.0.2.1'}={}){
+    return worker.fetch(new Request(base+path,{method,headers:{Origin:origin,'CF-Connecting-IP':ip,Cookie:'home_session='+token,...(body!==undefined?{'Content-Type':'application/json'}:{})},body:body===undefined?undefined:JSON.stringify(body)}),env);
   }
   return {DB,env,req,owner,member,outsider};
 }
@@ -108,9 +109,9 @@ test('OAuth start has PKCE and nonce, callback rejects mismatched state',async()
 });
 test('complete OAuth callback creates hashed local session and consumes state',async t=>{
   const {env,DB}=await fixture();
-  const start=await worker.fetch(new Request(base+'/auth/login'),env);
+  const start=await worker.fetch(new Request(base+'/auth/login?next=assistant'),env);
   const params=new URL(start.headers.get('location')).searchParams;
-  const browser=start.headers.get('set-cookie').split(';')[0];
+  const browser=start.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
   const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
   const jwk=await crypto.subtle.exportKey('jwk',pair.publicKey);jwk.kid='test';
   const at=Math.floor(Date.now()/1000);
@@ -133,7 +134,7 @@ test('complete OAuth callback creates hashed local session and consumes state',a
   });
   const url=base+'/auth/callback?code=real-code&state='+params.get('state');
   const response=await worker.fetch(new Request(url,{headers:{Cookie:browser}}),env);
-  assert.equal(response.headers.get('location'),'/#panel');
+  assert.equal(response.headers.get('location'),'/#assistant');
   const value=response.headers.getSetCookie().find(c=>c.startsWith('home_session=')).split(';')[0];
   const session=await worker.fetch(new Request(base+'/api/session',{headers:{Cookie:value}}),env);
   assert.equal((await session.json()).user.name,'Cris');
@@ -202,4 +203,30 @@ test('device scan is independently encrypted, owner-only, versioned and deletabl
   assert.equal((await req(path,{method:'DELETE',token:member})).status,403);
   assert.equal((await req(path,{method:'DELETE'})).status,200);
   assert.equal((await (await req(path)).json()).profile,null);
+});
+test('guest assistant is opt-in, limited by pseudonym and shared quota without access to household data',async()=>{
+  const {req,env,DB}=await fixture(),calls=[];
+  env.AI_ENABLED='true';env.AI={run:async(model,params)=>{calls.push(params);return {response:'Hola, familia.'};}};
+  const ask=(ip,body={prompt:'Hola',consent:true},origin=base)=>req('/api/assistant',{method:'POST',token:'missing',body,ip,origin});
+  assert.equal((await ask('192.0.2.1')).status,401);
+  env.AI_GUEST_ENABLED='true';
+  const session=await (await req('/api/session',{token:'missing'})).json();
+  assert.equal(session.aiGuestEnabled,true);assert.equal(session.user,null);
+  assert.equal((await ask('192.0.2.1',{prompt:'Hola',consent:false})).status,400);
+  assert.equal((await ask('192.0.2.1',{prompt:'Hola',consent:true},'https://evil.test')).status,403);
+  const first=await ask('192.0.2.1');
+  assert.equal(first.status,200);assert.deepEqual(await first.json(),{answer:'Hola, familia.',mode:'guest'});
+  assert.equal((await ask('192.0.2.1')).status,200);
+  assert.equal((await ask('192.0.2.1')).status,429);
+  for(const ip of ['192.0.2.2','192.0.2.3'])for(let i=0;i<2;i++)assert.equal((await ask(ip)).status,200);
+  assert.equal((await ask('192.0.2.4')).status,429);
+  assert.equal(calls.length,6);
+  assert.equal(calls[0].max_tokens,384);
+  assert.equal(calls[0].messages[1].content,'Hola');
+  assert.ok(!JSON.stringify(DB.db.prepare('SELECT * FROM ai_guest_usage').all()).includes('192.0.2.'));
+  assert.equal((await req('/api/homes',{token:'missing'})).status,401);
+  assert.equal((await req('/api/homes',{token:'missing',method:'POST',body:{name:'No'}})).status,401);
+  assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}})).status,200);
+  DB.db.prepare('UPDATE ai_global SET count=30').run();
+  assert.equal((await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}})).status,429);
 });

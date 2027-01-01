@@ -14,6 +14,7 @@ ACCOUNTS_CLIENT_ID = "atdev-home"
 APP_ORIGIN = "https://atdev-home.cristopheriguaran-7.workers.dev"
 AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
 AI_ENABLED = "true"
+AI_GUEST_ENABLED = "true"
 
 [[d1_databases]]
 binding = "DB"
