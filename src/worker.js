@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.5.0';
+const VERSION='0.5.1';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -72,6 +72,17 @@ async function login(req,env){
   const params=new URLSearchParams({client_id:env.ACCOUNTS_CLIENT_ID,redirect_uri:origin(req)+'/auth/callback',response_type:'code',scope:'openid profile',state,nonce,code_challenge:await hash(verifier),code_challenge_method:'S256'});
   return redirect(issuer(env)+'/oauth/authorize?'+params,[setCookie(req,'home_oauth',browser,600),setCookie(req,'home_oauth_next',next,600)]);
 }
+// Accounts moved from Render to its own Worker with the same persisted
+// PostgreSQL users and RSA signing key. Only this exact verified issuer may
+// reuse an existing legacy subject; all other providers remain isolated.
+export async function accountUserId(env,provider,sub){
+  const current=provider+'|'+sub;
+  if(provider==='https://atdev-accounts.cristopheriguaran-7.workers.dev'){
+    const legacy='https://atdev-accounts.onrender.com|'+sub;
+    if(await one(env,'SELECT id FROM users WHERE id=?',legacy))return legacy;
+  }
+  return current;
+}
 async function callback(req,env){
   const clear=[setCookie(req,'home_oauth','',0),setCookie(req,'home_oauth_next','',0)];
   const next=cookie(req,'home_oauth_next')==='assistant'?'assistant':'panel';
@@ -87,7 +98,7 @@ async function callback(req,env){
     const claims=await verifyIdToken(tokens.id_token,keys,{issuer:provider,clientId:env.ACCOUNTS_CLIENT_ID,nonce:attempt.nonce});
     const info=await providerJSON(provider+'/oauth/userinfo',{headers:{Authorization:'Bearer '+tokens.access_token}});
     if(info.sub!==claims.sub)throw Error('Mismatched subject');
-    const userId=provider+'|'+claims.sub,name=String(info.name||'Mi cuenta').slice(0,80),token=random();
+    const userId=await accountUserId(env,provider,claims.sub),name=String(info.name||'Mi cuenta').slice(0,80),token=random();
     // Short-lived local session, no token/refresh token stored; log in again after expiry.
     const ttl=Math.min(3600,Math.floor(Number(tokens.expires_in)));
     if(!Number.isFinite(ttl)||ttl<1)throw Error('Invalid expiry');

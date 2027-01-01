@@ -2,7 +2,7 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.5.0
+## Versión 0.5.1
 
 Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
@@ -33,7 +33,7 @@ El Worker sirve tanto el sitio como la API, con el mismo origen. No requiere VPS
 1. Instala Node.js 24 y ejecuta `npm install`, `npx wrangler login`.
 2. Para otra instancia, crea otro almacenamiento (la instancia oficial ya existe): `npx wrangler d1 create atdev-home`. Copia el UUID real a `database_id` en `wrangler.toml`.
 3. Para desarrollo, ejecuta `npm run db:local` y `npm run dev`. El modo de prueba no requiere OAuth. No uses datos privados en la base de desarrollo.
-4. En una instalación diferente, ajusta `APP_ORIGIN` a la URL HTTPS exacta de Home, sin barra final, y conserva `ACCOUNTS_ISSUER` si usas el servidor Render de AtDev Accounts.
+4. En una instalación diferente, ajusta `APP_ORIGIN` a la URL HTTPS exacta de Home, sin barra final, y conserva `ACCOUNTS_ISSUER` si usas el Worker oficial de AtDev Accounts.
 5. Registra el cliente OIDC si creas otra instancia (ver abajo), configura un secreto de 32 bytes en formato base64url sin padding con `npx wrangler secret put HOME_PRIVATE_KEY` y conserva el mismo secreto en siguientes despliegues. La pérdida de la clave impide descifrar fichas existentes. En producción oficial ya está configurado. Ejecuta `npm run db:remote` y `npm run deploy`.
 6. Abre `/api/health` y comprueba acceso, creación de dos hogares, aislamiento, invitación, cierre de sesión y expiración.
 7. Revisa los términos, cuotas y costes de Workers AI. La instancia oficial tiene `AI_ENABLED=true`; puedes desactivarlo y redesplegar. Tiene límite inicial de 10 preguntas por usuario y 30 globales por día UTC; no es garantía de gratuidad. Revisa y ajusta estos valores conforme al presupuesto. Puedes retirar la sección `[ai]` si no usarás IA.
@@ -140,3 +140,7 @@ Llama 4 Scout es el modelo predeterminado, con IBM Granite 4 Micro como respaldo
 ## 0.5.0 — Organizador rápido
 
 Prepara tareas y compras iniciales, repite compras anteriores, genera un menú de siete almuerzos a partir de recetas propias o sugerencias y crea tareas para revisar vencimientos. Extrae ingredientes anotados del menú. También interpreta entradas breves y recupera exportaciones JSON por lotes de hasta 40 registros, con vista previa y guardado explícito. No inventa transacciones, aparatos ni cantidades de despensa. El análisis se realiza en el navegador, sin enviar los datos a Workers AI. Los registros seleccionados se guardan en una operación atómica autenticada o localmente en el modo de prueba.
+
+## 0.5.1 — AtDev Accounts en Workers
+
+Home redirige al proveedor OIDC oficial https://atdev-accounts.cristopheriguaran-7.workers.dev. Ambos runtimes de Accounts comparten la misma identidad de firma RSA y base de cuentas; únicamente el nuevo emisor oficial puede reutilizar un identificador local existente del emisor anterior con el mismo subject, después de verificar firma, audiencia, nonce y UserInfo. Así se conservan hogares, miembros y sesiones locales sin copiar datos o duplicar cuentas. No se cambia el registro de otros clientes OAuth.

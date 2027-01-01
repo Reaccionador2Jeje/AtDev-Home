@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFileSync} from 'node:fs';
-import worker,{verifyIdToken} from '../src/worker.js';
+import worker,{verifyIdToken,accountUserId} from '../src/worker.js';
 import {validateItem,balance,dateValid,validatePrivate,routerURL,privateGateway,validateScan} from '../public/model.js';
 const base='https://home.example.test';
 const hash=async s=>Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(s))).toString('base64url');
@@ -22,7 +22,7 @@ function database(){
   return {db,prepare,async batch(stmts){db.exec('BEGIN');try{const result=[];for(const s of stmts)result.push(await s.run());db.exec('COMMIT');return result;}catch(e){db.exec('ROLLBACK');throw e;}}};
 }
 async function fixture(){
-  const DB=database(),env={DB,APP_ORIGIN:base,ACCOUNTS_ISSUER:'https://atdev-accounts.onrender.com',ACCOUNTS_CLIENT_ID:'atdev-home',AI_ENABLED:'false',HOME_PRIVATE_KEY:Buffer.alloc(32,42).toString('base64url')};
+  const DB=database(),env={DB,APP_ORIGIN:base,ACCOUNTS_ISSUER:'https://atdev-accounts.cristopheriguaran-7.workers.dev',ACCOUNTS_CLIENT_ID:'atdev-home',AI_ENABLED:'false',HOME_PRIVATE_KEY:Buffer.alloc(32,42).toString('base64url')};
   const owner='A'.repeat(43),member='B'.repeat(43),outsider='C'.repeat(43),tokens=[owner,member,outsider];
   for(let i=0;i<3;i++){
     DB.db.prepare('INSERT INTO users VALUES(?,?,?)').run('user-'+i,'Persona '+i,1);
@@ -109,7 +109,12 @@ test('OAuth start has PKCE and nonce, callback rejects mismatched state',async()
 });
 test('complete OAuth callback creates hashed local session and consumes state',async t=>{
   const {env,DB}=await fixture();
+  const legacy='https://atdev-accounts.onrender.com|123';
+  DB.db.prepare('INSERT INTO users VALUES(?,?,?)').run(legacy,'Anterior',1);
+  const home=id();DB.db.prepare('INSERT INTO homes VALUES(?,?,?)').run(home,'Casa existente',1);
+  DB.db.prepare('INSERT INTO memberships VALUES(?,?,?,?)').run(home,legacy,'owner',1);
   const start=await worker.fetch(new Request(base+'/auth/login?next=assistant'),env);
+  assert.equal(new URL(start.headers.get('location')).origin,env.ACCOUNTS_ISSUER);
   const params=new URL(start.headers.get('location')).searchParams;
   const browser=start.headers.getSetCookie().map(c=>c.split(';')[0]).join('; ');
   const pair=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
@@ -137,7 +142,7 @@ test('complete OAuth callback creates hashed local session and consumes state',a
   assert.equal(response.headers.get('location'),'/#assistant');
   const value=response.headers.getSetCookie().find(c=>c.startsWith('home_session=')).split(';')[0];
   const session=await worker.fetch(new Request(base+'/api/session',{headers:{Cookie:value}}),env);
-  assert.equal((await session.json()).user.name,'Cris');
+  const signedIn=await session.json();assert.equal(signedIn.user.name,'Cris');assert.equal(signedIn.user.id,legacy);assert.equal(signedIn.homes[0].id,home);
   assert.equal(DB.db.prepare('SELECT count(*) AS n FROM sessions WHERE token_hash=?').get(value.split('=')[1]).n,0);
   assert.equal(DB.db.prepare('SELECT count(*) AS n FROM oauth_attempts').get().n,0);
   const replay=await worker.fetch(new Request(url,{headers:{Cookie:browser}}),env);
@@ -275,4 +280,12 @@ test('bulk item creation is authorized, validated and atomic within household ca
   DB.db.exec('BEGIN');for(let i=0;i<1997;i++)insert.run(crypto.randomUUID(),id,'tasks',data,1,1,'user-0');DB.db.exec('COMMIT');
   assert.equal((await batch(entries)).status,409);
   assert.equal(DB.db.prepare('SELECT COUNT(*) AS n FROM items').get().n,1999);
+});
+
+test('only the official Workers issuer can reuse an existing Render account subject',async()=>{
+  const {env,DB}=await fixture(),legacy='https://atdev-accounts.onrender.com|old';
+  DB.db.prepare('INSERT INTO users VALUES(?,?,?)').run(legacy,'Prueba',1);
+  assert.equal(await accountUserId(env,env.ACCOUNTS_ISSUER,'old'),legacy);
+  assert.equal(await accountUserId(env,env.ACCOUNTS_ISSUER,'new'),env.ACCOUNTS_ISSUER+'|new');
+  assert.equal(await accountUserId(env,'https://different.example','old'),'https://different.example|old');
 });
