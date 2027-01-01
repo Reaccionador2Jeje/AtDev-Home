@@ -2,7 +2,7 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.4.3
+## Versión 0.5.0
 
 Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
@@ -136,3 +136,7 @@ El servidor procesa tanto la respuesta clásica como el formato OpenAI de opcion
 ## 0.4.3 — Migración del modelo de IA
 
 Llama 4 Scout es el modelo predeterminado, con IBM Granite 4 Micro como respaldo para errores de disponibilidad del modelo. Cada intento cuenta dentro del cupo global.
+
+## 0.5.0 — Organizador rápido
+
+Prepara tareas y compras iniciales, repite compras anteriores, genera un menú de siete almuerzos a partir de recetas propias o sugerencias y crea tareas para revisar vencimientos. Extrae ingredientes anotados del menú. También interpreta entradas breves y recupera exportaciones JSON por lotes de hasta 40 registros, con vista previa y guardado explícito. No inventa transacciones, aparatos ni cantidades de despensa. El análisis se realiza en el navegador, sin enviar los datos a Workers AI. Los registros seleccionados se guardan en una operación atómica autenticada o localmente en el modo de prueba.

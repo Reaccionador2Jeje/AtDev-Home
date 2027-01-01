@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.4.3';
+const VERSION='0.5.0';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -303,6 +303,20 @@ async function api(req,env,path){
     const id=crypto.randomUUID();
     const cap=await one(env,'SELECT COUNT(*) AS n FROM items WHERE home_id=?',home);if(cap.n>=2000)fail(409,'Límite de 2.000 registros del hogar alcanzado.');
     await run(env,'INSERT INTO items VALUES(?,?,?,?,?,?,?)',id,home,kind,JSON.stringify(valid),now(),now(),user.id);return json({id},201);
+  }
+  if(resource==='items'&&item==='bulk'&&method==='POST'){
+    const {entries}=await body(req);
+    if(!Array.isArray(entries)||entries.length<1||entries.length>40)fail(400,'Envía entre 1 y 40 registros.');
+    let valid;
+    try{valid=entries.map(i=>({id:crypto.randomUUID(),kind:i?.kind,data:validateItem(i?.kind,i?.data)}));}catch(e){fail(400,e.message);}
+    const stamp=now();
+    // Single bounded insert: no partially imported batch, even when the household is near its cap.
+    const result=await run(env,`INSERT INTO items
+      SELECT json_extract(value,'$.id'),?,json_extract(value,'$.kind'),json_extract(value,'$.data'),?,?,?
+      FROM json_each(?) WHERE (SELECT COUNT(*) FROM items WHERE home_id=?)+?<=2000`,
+      home,stamp,stamp,user.id,JSON.stringify(valid),home,valid.length);
+    if(result.meta.changes!==valid.length)fail(409,'No hay espacio para todos los registros del lote (límite de 2.000).');
+    return json({count:valid.length},201);
   }
   if(resource==='items'&&item&&method==='PATCH'){
     const row=await one(env,'SELECT kind,updated_at FROM items WHERE id=? AND home_id=?',item,home);if(!row)fail(404,'Registro no encontrado.');

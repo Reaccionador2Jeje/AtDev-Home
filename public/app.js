@@ -1,3 +1,4 @@
+import {quickEntries,suggestions,suggestionGroups,parseImport,excludeIdentical} from './organizer.js';
 import {sections,validateItem,balance,money,today,privateFields,validatePrivate,routerURL,validateScan} from './model.js';
 const $=s=>document.querySelector(s), view=$('#view'), notices=$('#notices');
 function h(tag,attrs={},...children){
@@ -23,6 +24,8 @@ const todayMonth=()=>today().slice(0,7);
 const localKey='atdev-home-demo-v1';
 let user=null, homes=[], active='', items=[], demo=false, available=false, aiEnabled=false, aiGuestEnabled=false, online=false;
 let current='', busy=false, editor=null, search='', month=todayMonth(), chat=[], rendered=0, lastNotice='';
+let organizerRows=[],organizerErrors=[],organizerText='',organizerLabel='';
+function clearOrganizer(){organizerRows=[];organizerErrors=[];organizerText='';organizerLabel='';}
 let assistantBusy=false,assistantDraft='',assistantConsent=false,assistantError='';
 function message(text,error=false){notices.replaceChildren(h('div',{class:error?'error':'status',role:error?'alert':'status'},text));}
 function clearMessage(){notices.replaceChildren();}
@@ -45,7 +48,7 @@ function account(){
   else bar.append(h('a',{href:'/auth/login'},'Entrar con AtDev Accounts'));
 }
 function tools(){
-  const rows=[['panel','Vista general'],...Object.entries(sections).map(([k,v])=>[k,v.name]),['network','Dirección y red del hogar'],['assistant','Asistente IA']];
+  const rows=[['panel','Vista general'],['organizer','Organizador rápido'],...Object.entries(sections).map(([k,v])=>[k,v.name]),['network','Dirección y red del hogar'],['assistant','Asistente IA']];
   $('#tools').replaceChildren(...rows.map(([key,label])=>link(label,key,current===key?'active':'')));
   document.querySelectorAll('nav a').forEach(a=>{const on=a.getAttribute('href')==='#'+current;a.classList.toggle('active',on);if(on)a.setAttribute('aria-current','page');else a.removeAttribute('aria-current');});
 }
@@ -92,7 +95,7 @@ const stat=(label,value)=>h('div',{},h('span',{class:'muted'},label),h('strong',
 const stats=(...stats)=>h('div',{class:'stats'},stats);
 function homePicker(){
   if(demo)return p('Modo de prueba: los datos se guardan únicamente en este navegador. No introduzcas datos privados.','notice');
-  const select=h('select',{id:'home-picker','aria-label':'Hogar activo',onchange:e=>perform(async()=>{active=e.target.value;editor=null;lastNotice='';await reload();})});
+  const select=h('select',{id:'home-picker','aria-label':'Hogar activo',onchange:e=>perform(async()=>{active=e.target.value;editor=null;lastNotice='';clearOrganizer();await reload();})});
   for(const home of homes)select.append(h('option',{value:home.id,selected:home.id===active},home.name));
   return toolbar(h('label',{for:'home-picker'},'Hogar:'),select,button('Actualizar',()=>perform(reload,'Datos actualizados.')),link('Administrar','family','button'));
 }
@@ -104,6 +107,7 @@ function panel(){
   const near=items.filter(i=>i.kind==='pantry'&&i.data.date&&i.data.date<=new Date(Date.now()+86400000*7).toISOString().slice(0,10));
   return [...title('Vista general del hogar','Toda la información importante, en un mismo lugar.'),homePicker(),
     stats(stat('Tareas pendientes',pending.length),stat('Compras pendientes',shopping.length),stat('Saldo del mes',currency(income-expense))),
+    h('section',{class:'notice'},h('strong',{},'Menos formularios, más tiempo para la familia'),p('Prepara listas, un menú semanal o varios registros en un solo paso.'),link('Abrir organizador rápido','organizer','button primary')),
     h('div',{class:'section-grid'},
       h('article',{},h('h3',{},link('Próximos eventos','events')),upcoming.length?h('ul',{class:'summary-list'},upcoming.map(i=>h('li',{},i.data.date+' · '+i.data.title))):p('No hay eventos próximos.')),
       h('article',{},h('h3',{},link('Despensa','pantry')),near.length?h('ul',{class:'summary-list'},near.slice(0,5).map(i=>h('li',{},i.data.title+' · '+i.data.date))):p('No hay vencimientos próximos.')),
@@ -184,8 +188,65 @@ function sectionPage(kind){
     monthly?monthBar():null,
     summary?stats(stat('Ingresos',currency(summary.income)),stat('Gastos',currency(summary.expense)),stat('Saldo',currency(summary.income-summary.expense))):null,
     kind==='events'?calendar():null,
-    toolbar(button('Añadir '+s.singular,()=>{editor={};render();},'primary'),h('input',{type:'search','aria-label':'Buscar '+s.name,placeholder:'Buscar…',value:search,oninput:e=>{search=e.target.value;fillList();}})),
+    toolbar(link('Añadir varios / sugerencias','organizer','button'),button('Añadir '+s.singular,()=>{editor={};render();},'primary'),h('input',{type:'search','aria-label':'Buscar '+s.name,placeholder:'Buscar…',value:search,oninput:e=>{search=e.target.value;fillList();}})),
     editor?formFor(kind,editing):null,list];
+}
+function setOrganizerPreview(entries,label,errors=[]){
+  organizerRows=entries.map(entry=>({entry,selected:true}));
+  organizerLabel=label;organizerErrors=errors;render().then(()=>document.querySelector('#organizer-preview')?.scrollIntoView?.({block:'start'}));
+}
+function entrySummary({kind,data}){
+  const parts=[sections[kind].name,data.title];
+  for(const [key,label,type] of sections[kind].fields){
+    if(key==='title'||type==='checkbox'||!data[key])continue;
+    if(type==='textarea')parts.push(label+': '+data[key].slice(0,100)+(data[key].length>100?'…':''));
+    else parts.push(key==='amount'?currency(data[key]):label+': '+data[key]);
+  }
+  return parts.join(' · ');
+}
+async function saveOrganizer(){
+  const selected=organizerRows.filter(r=>r.selected).map(r=>r.entry);
+  if(!selected.length){message('Selecciona al menos un registro.',true);return;}
+  if(selected.length>40){message('Selecciona hasta 40 registros por vez.',true);return;}
+  if(new TextEncoder().encode(JSON.stringify({entries:selected})).length>19500){message('El lote es demasiado largo. Desmarca algunos registros y guarda por partes.',true);return;}
+  const home=active;
+  await perform(async()=>{
+    if(demo){
+      if(items.length+selected.length>2000)throw Error('Límite de 2.000 registros alcanzado.');
+      const stamp=Date.now();items=[...selected.map(entry=>({...entry,id:demoId(),created_at:stamp,updated_at:stamp})),...items];saveDemo();
+    }else{await api('/homes/'+home+'/items/bulk','POST',{entries:selected});await reload();}
+    organizerRows=organizerRows.filter(r=>!r.selected);organizerErrors=[];organizerLabel=organizerRows.length?'Registros que todavía no has guardado':'';
+  },selected.length+' registros guardados.');
+}
+function organizerPage(){
+  const preview=organizerLabel?h('section',{class:'form organizer-preview',id:'organizer-preview'},
+    h('h2',{},organizerLabel),
+    organizerErrors.length?h('ul',{class:'notice'},organizerErrors.map(e=>h('li',{},e))):null,
+    organizerRows.length?h('div',{class:'toolbar'},button('Seleccionar todos',()=>{organizerRows.forEach(r=>r.selected=true);render();}),button('Desmarcar todos',()=>{organizerRows.forEach(r=>r.selected=false);render();})):empty('No hay registros nuevos para sugerir.'),
+    organizerRows.map((row,i)=>h('label',{class:'check-label organizer-row'},h('input',{type:'checkbox',checked:row.selected,'aria-label':'Guardar '+row.entry.data.title,onchange:e=>{row.selected=e.target.checked;}}),h('span',{},entrySummary(row.entry)))),
+    organizerRows.length?toolbar(button('Guardar registros seleccionados',saveOrganizer,'primary'),button('Descartar vista previa',()=>{organizerRows=[];organizerErrors=[];organizerLabel='';render();})):null,
+    organizerRows.length?p('Revisa la lista antes de guardar. Puedes editar cada registro después desde su sección.','muted'):null
+  ):null;
+  return [...title('Organizador rápido','Genera listas, reutiliza datos y registra varias cosas de una vez.'),homePicker(),
+    preview,
+    h('h2',{},'Preparar automáticamente'),
+    h('div',{class:'section-grid'},Object.entries(suggestionGroups).map(([key,group])=>h('article',{},h('h3',{},group.label),p(group.description),button('Preparar '+group.label.toLowerCase(),()=>{try{setOrganizerPreview(suggestions(key,items),group.label);}catch(e){message(e.message,true);}})))),
+    h('form',{class:'form',onsubmit:e=>{e.preventDefault();organizerText=e.currentTarget.elements.namedItem('quick').value;try{const result=quickEntries(organizerText);setOrganizerPreview(result.entries,'Vista previa de tus registros',result.errors);}catch(error){message(error.message,true);}}},
+      h('h2',{},'Escribe varias cosas a la vez'),
+      p('Una frase por línea. Las fechas «hoy» y «mañana» usan el día de tu dispositivo; los gastos e ingresos se anotan para hoy.'),
+      h('label',{for:'quick-lines'},'¿Qué quieres registrar?'),
+      h('textarea',{id:'quick-lines',name:'quick',rows:6,required:true,maxlength:9000,placeholder:'Comprar leche; 2 litros\nTarea sacar la basura\nGasto $4.500 supermercado\nEvento mañana 18:00 Reunión',oninput:e=>{organizerText=e.target.value;}},organizerText),
+      h('details',{},h('summary',{},'Más ejemplos'),h('ul',{},['Despensa arroz; 1 kg','Tarea barrer; Ana; 2027-01-03','Ingreso $10.000 venta','Almuerzo mañana lentejas','Nota Recados; Llamar al servicio técnico','Receta Ensalada; tomate, lechuga; Lavar y mezclar','Aparato televisor; living'].map(t=>h('li',{},t)))),
+      h('button',{type:'submit',class:'primary'},'Preparar registros')),
+    h('h2',{},'Recuperar registros existentes'),
+    p('Importa una copia JSON exportada por AtDev Home. Solo se muestran hasta 40 registros nuevos por lote. No incluye la ficha privada ni el informe de red.'),
+    h('label',{for:'organizer-import'},'Elegir archivo JSON'),
+    h('input',{id:'organizer-import',type:'file',accept:'.json,application/json',onchange:async e=>{
+      const file=e.target.files?.[0],home=active;if(!file)return;
+      try{if(file.size>2000000)throw Error('El archivo supera 2 MB.');const entries=excludeIdentical(parseImport(await file.text()),items);if(home!==active||current!=='organizer')return;setOrganizerPreview(entries.slice(0,40),'Importar registros'+(entries.length>40?' (primeros 40 de '+entries.length+')':''));}
+      catch(error){message(error.message,true);}
+    }}),
+    h('h2',{},'Dispositivos reales'),p('La aplicación web no puede ver los equipos conectados a tu router por sí sola. Puedes importar el informe del detector local para Windows o Linux, sin publicar tu red.'),link('Abrir dirección y red','network','button')];
 }
 function simpleForm(label,buttonLabel,fn){
   return h('form',{class:'form',onsubmit:e=>{e.preventDefault();const value=e.currentTarget.elements.namedItem('value').value;perform(()=>fn(value),'Cambios guardados.');}},h('label',{for:'field-value-'+buttonLabel.replace(/\s+/g,'-')},label),h('input',{name:'value',id:'field-value-'+buttonLabel.replace(/\s+/g,'-'),required:true,maxlength:80}),h('div',{},h('button',{type:'submit',class:'primary'},buttonLabel)));
@@ -343,10 +404,10 @@ function settings(){
     h('h2',{},'Identidad'),p('AtDev Accounts administra tus credenciales. Home no almacena contraseñas.'),h('a',{href:'https://atdev-accounts.onrender.com/',target:'_blank',rel:'noopener'},'Abrir AtDev Accounts'),h('h2',{},'Privacidad'),link('Cómo se utilizan los datos','privacy')];
 }
 function information(page){
-  if(page==='help')return [...title('Guía de uso'),h('ol',{class:'summary-list'},h('li',{},'Inicia sesión con tu AtDev Account o prueba sin cuenta.'),h('li',{},'En Mi familia, crea un hogar o copia un código de invitación.'),h('li',{},'Invita a quienes quieras que compartan tus registros.'),h('li',{},'En cada herramienta, usa Añadir, Editar y Eliminar. Puedes actualizar los datos para ver cambios de otros familiares.'),h('li',{},'El asistente necesita tu permiso y conexión. Puedes usarlo como invitado con cupo reducido o iniciar sesión con AtDev Accounts.')),
+  if(page==='help')return [...title('Guía de uso'),h('ol',{class:'summary-list'},h('li',{},'Inicia sesión con tu AtDev Account o prueba sin cuenta.'),h('li',{},'En Mi familia, crea un hogar o copia un código de invitación.'),h('li',{},'Invita a quienes quieras que compartan tus registros.'),h('li',{},'Usa el Organizador rápido para preparar listas, menús o muchos registros a la vez. En cada herramienta puedes editar y eliminar los registros.'),h('li',{},'El asistente necesita tu permiso y conexión. Puedes usarlo como invitado con cupo reducido o iniciar sesión con AtDev Accounts.')),
     h('h2',{},'Preguntas frecuentes'),h('h3',{},'¿Necesito instalar algo?'),p('No. Utiliza el navegador de tu celular o computador.'),h('h3',{},'¿Puedo administrar el router?'),p('La ficha privada permite anotar la dirección, el proveedor, la IP privada y mediciones de red; puede abrir el panel del router desde tu propia Wi-Fi. Puedes consultar los vecinos de tu red con el detector local opcional para Windows o Linux; no modifica equipos.'),h('h3',{},'¿Se pueden controlar luces?'),p('No todavía. Mi casa permite anotar aparatos, habitaciones y estados manuales.'),h('h3',{},'¿Puedo usarlo sin cuenta?'),p('Sí, en modo de prueba. Los datos quedan en el navegador, no se comparten.'),links(link('Mi familia','family','button'),link('Inicio','inicio','button'))];
   if(page==='privacy')return [...title('Privacidad'),p('En modo de prueba los datos se almacenan localmente en el navegador. En modo con cuenta, los registros se guardan en el servicio Home y se comparten con los miembros autorizados del hogar.'),p('AtDev Accounts proporciona la identidad y el nombre de usuario mediante OAuth. Home conserva una sesión temporal y no guarda contraseñas ni tokens de acceso del proveedor.'),p('El asistente envía solo la consulta que escribes a Workers AI con tu autorización; no adjunta tus registros del hogar. No escribas datos privados. Las respuestas no se guardan en el servidor de Home. Los invitados tienen un contador diario con un identificador derivado de su conexión, no la IP original, para limitar el uso.'),p('La ficha de dirección y red es opcional y exclusiva del administrador. Se cifra en el servidor, no se adjunta a consultas de IA y no aparece en la exportación general. No se almacenan contraseñas Wi-Fi. Puedes borrar esa ficha y el informe de detección desde su página. El informe contiene solo IP privadas y estados observados, cifrados y visibles al administrador; nunca se adjunta a la IA.'),p('Evita guardar información sensible. La exportación crea un archivo en tu dispositivo. Un administrador puede quitar acceso a otros miembros. El borrado completo de datos de una cuenta requiere una operación administrativa; esta versión no tiene borrado automático de cuenta.')];
-  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Edición local PHP'),p('También puedes instalar una edición local con PHP y SQLite para usarla sin Internet. Mantiene registros independientes; la versión en línea conserva tus AtDev Accounts, familias e IA.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home/tree/feat/home-0.1.0/php',target:'_blank',rel:'noopener noreferrer'},'Guía de instalación PHP'),h('h2',{},'Código abierto'),p('Versión 0.4.3. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
+  return [...title('Acerca de AtDev Home'),p('AtDev Home es un proyecto de AtDev Dev para llevar herramientas digitales fáciles de usar a las familias.'),h('h2',{},'Diseñado para el día a día'),p('Interfaz clásica, en español, sin instalaciones, sin comandos y con acceso desde celulares y computadores.'),h('h2',{},'Edición local PHP'),p('También puedes instalar una edición local con PHP y SQLite para usarla sin Internet. Mantiene registros independientes; la versión en línea conserva tus AtDev Accounts, familias e IA.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home/tree/feat/home-0.1.0/php',target:'_blank',rel:'noopener noreferrer'},'Guía de instalación PHP'),h('h2',{},'Código abierto'),p('Versión 0.5.0. HTML, CSS y JavaScript sin frameworks de interfaz.'),h('a',{href:'https://github.com/Reaccionador2Jeje/AtDev-Home',target:'_blank',rel:'noopener'},'Repositorio en GitHub')];
 }
 async function render(){
   const ticket=++rendered;
@@ -359,15 +420,15 @@ async function render(){
   }else if(current==='settings')content=settings();
   else if(current==='assistant')content=assistantPage();
   else if(current==='network'){try{content=await networkPage();}catch(e){content=[...title('Dirección y red del hogar'),p(e.message,'error')];}}
-  else if(current==='panel'||Object.hasOwn(sections,current)){
+  else if(current==='panel'||current==='organizer'||Object.hasOwn(sections,current)){
     if(!canUse())content=user?[...title('Configura tu hogar'),p('Crea un hogar privado o únete a uno para empezar.'),link('Ir a Mi familia','family','button primary')]:gate();
-    else content=current==='panel'?panel():sectionPage(current);
+    else content=current==='panel'?panel():current==='organizer'?organizerPage():sectionPage(current);
   }else content=[...title('Página no encontrada'),link('Volver al inicio','inicio')];
   if(ticket===rendered)view.replaceChildren(...content.flat(Infinity).filter(x=>x!==null&&x!==undefined));
 }
 function navigate(){
   const route=location.hash.slice(1)||'inicio';
-  if(route!==current){editor=null;search='';month=todayMonth();lastNotice='';clearMessage();}
+  if(route!==current){clearOrganizer();editor=null;search='';month=todayMonth();lastNotice='';clearMessage();}
   current=route;render();
 }
 window.addEventListener('hashchange',navigate);

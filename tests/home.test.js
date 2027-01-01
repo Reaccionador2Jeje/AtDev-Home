@@ -258,3 +258,21 @@ test('assistant retries unavailable model with a bounded fallback; does not retr
   env.AI={run:async model=>{models.push(model);throw new Error('unsupported model');}};
   assert.equal((await ask()).status,503);assert.equal(models.length,4);assert.equal(DB.db.prepare('SELECT count FROM ai_global').get().count,30);
 });
+test('bulk item creation is authorized, validated and atomic within household cap',async()=>{
+  const {req,DB,outsider}=await fixture();
+  const {id}=await (await req('/api/homes',{method:'POST',body:{name:'Casa'}})).json();
+  const path='/api/homes/'+id+'/items';
+  const entries=[{kind:'tasks',data:{title:'Barrer'}},{kind:'shopping',data:{title:'Leche',quantity:'1 litro'}}];
+  const batch=(entries,token)=>req(path+'/bulk',{method:'POST',token,body:{entries}});
+  assert.equal((await batch(entries,outsider)).status,404);
+  assert.equal((await batch([...entries,{kind:'expenses',data:{title:'No inventar'}}])).status,400);
+  assert.equal((await (await req(path)).json()).length,0);
+  assert.equal((await batch(Array(41).fill(entries[0]))).status,400);
+  const result=await batch(entries);assert.equal(result.status,201);assert.equal((await result.json()).count,2);
+  assert.equal((await (await req(path)).json()).length,2);
+  const data=JSON.stringify({title:'Tarea',person:'',date:'',done:false});
+  const insert=DB.db.prepare('INSERT INTO items VALUES(?,?,?,?,?,?,?)');
+  DB.db.exec('BEGIN');for(let i=0;i<1997;i++)insert.run(crypto.randomUUID(),id,'tasks',data,1,1,'user-0');DB.db.exec('COMMIT');
+  assert.equal((await batch(entries)).status,409);
+  assert.equal(DB.db.prepare('SELECT COUNT(*) AS n FROM items').get().n,1999);
+});

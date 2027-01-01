@@ -38,6 +38,7 @@ test('authenticated family forms create, rename and join households; AI form ren
     if(path==='/api/homes/home-1/private')return Response.json({profile:null,version:null});
     if(path==='/api/homes/home-1/scan')return Response.json({profile:{schema:1,mode:'passive',network:'192.168.1.0/24',gateway:'192.168.1.1',local:'192.168.1.20',observedAt:Math.floor(Date.now()/1000),devices:[{ip:'192.168.1.20',state:'LOCAL'}]},version:1});
     if(path==='/api/homes/home-1/items')return Response.json([]);
+    if(path==='/api/homes/home-1/items/bulk'&&method==='POST')return Response.json({count:data.entries.length},{status:201});
     if(path==='/api/homes/home-1'&&method==='PATCH'){homes=[{...homes[0],name:data.name}];return Response.json({ok:true});}
     if(path==='/api/join'&&method==='POST')return Response.json({ok:true});
     if(path==='/api/assistant'&&method==='POST')return Response.json({answer:'Respuesta de prueba'});
@@ -75,6 +76,16 @@ test('authenticated family forms create, rename and join households; AI form ren
     assert.ok(view.textContent.includes('192.168.1.20'));
     assert.ok(view.textContent.includes('Descargar detector para Linux'));
     assert.ok(view.textContent.includes('Descargar detector para Windows'));
+    globalThis.location.hash='#organizer';events.hashchange();
+    const prep=await until(()=>view.all(n=>n.tagName==='BUTTON'&&n.textContent==='Preparar tareas de la casa')[0],'organizer');
+    prep.events.click();
+    const save=await until(()=>view.all(n=>n.tagName==='BUTTON'&&n.textContent==='Guardar registros seleccionados')[0],'preview');
+    assert.ok(view.textContent.includes('Barrer y ordenar'));
+    assert.equal(requests.filter(r=>r.path.endsWith('/bulk')).length,0);
+    await save.events.click();
+    await until(()=>nodes['#notices'].textContent.includes('7 registros guardados.'),'organizer saved');
+    assert.equal(requests.find(r=>r.path.endsWith('/bulk')).data.entries.length,7);
+
   }finally{
     for(const [k,v] of Object.entries(original)){if(v===undefined)delete globalThis[k];else globalThis[k]=v;}
   }
