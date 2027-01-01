@@ -2,7 +2,7 @@
 
 Tecnología para toda la familia. Un portal web en español, ligero y clásico, con HTML, CSS y JavaScript nativos, sin CLI para las familias ni dependencias de frontend.
 
-## Versión 0.4.2
+## Versión 0.4.3
 
 Incluye una edición local híbrida PHP + SQLite, detección opcional de la red local para Windows y Linux, y el asistente de IA habilitado. Conserva las correcciones de los formularios de familia y del asistente.
 
@@ -132,3 +132,7 @@ El acceso de invitado se controla con `AI_GUEST_ENABLED=true`: hasta 2 consultas
 ## 0.4.2 — Compatibilidad de respuestas de Workers AI
 
 El servidor procesa tanto la respuesta clásica como el formato OpenAI de opciones de chat, incluso dentro del sobre JSON de la API. Los diagnósticos registran únicamente categorías de errores, sin el texto de la consulta ni la respuesta.
+
+## 0.4.3 — Migración del modelo de IA
+
+Llama 4 Scout es el modelo predeterminado, con IBM Granite 4 Micro como respaldo para errores de disponibilidad del modelo. Cada intento cuenta dentro del cupo global.

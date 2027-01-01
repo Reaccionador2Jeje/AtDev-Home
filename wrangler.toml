@@ -12,7 +12,7 @@ ACCOUNTS_ISSUER = "https://atdev-accounts.onrender.com"
 ACCOUNTS_CLIENT_ID = "atdev-home"
 # Production origin; override for an independently registered development instance.
 APP_ORIGIN = "https://atdev-home.cristopheriguaran-7.workers.dev"
-AI_MODEL = "@cf/meta/llama-3.1-8b-instruct"
+AI_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct"
 AI_ENABLED = "true"
 AI_GUEST_ENABLED = "true"
 

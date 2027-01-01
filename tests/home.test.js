@@ -245,3 +245,16 @@ test('assistant supports direct, OpenAI-compatible and nested Worker AI response
   const err=await req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}});
   assert.equal(err.status,503);assert.ok(!(await err.json()).error.includes('Private provider information'));
 });
+test('assistant retries unavailable model with a bounded fallback; does not retry quota failures',async()=>{
+  const {req,env,DB}=await fixture();env.AI_ENABLED='true';const models=[];
+  env.AI={run:async model=>{models.push(model);if(models.length===1)throw new Error('unsupported model');return {choices:[{message:{content:'Modelo alternativo'}}]};}};
+  const ask=()=>req('/api/assistant',{method:'POST',body:{prompt:'Hola',consent:true}});
+  const response=await ask();assert.equal(response.status,200);assert.equal((await response.json()).answer,'Modelo alternativo');
+  assert.deepEqual(models,['@cf/meta/llama-4-scout-17b-16e-instruct','@cf/ibm-granite/granite-4.0-h-micro']);
+  assert.equal(DB.db.prepare('SELECT count FROM ai_global').get().count,2);
+  env.AI={run:async model=>{models.push(model);throw new Error('quota');}};
+  assert.equal((await ask()).status,503);assert.equal(models.length,3);
+  DB.db.prepare('UPDATE ai_global SET count=29').run();
+  env.AI={run:async model=>{models.push(model);throw new Error('unsupported model');}};
+  assert.equal((await ask()).status,503);assert.equal(models.length,4);assert.equal(DB.db.prepare('SELECT count FROM ai_global').get().count,30);
+});

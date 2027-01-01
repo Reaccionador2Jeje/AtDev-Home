@@ -1,7 +1,7 @@
 import { sections, validateItem, validatePrivate, validateScan } from '../public/model.js';
 
 const encoder=new TextEncoder(), decoder=new TextDecoder();
-const VERSION='0.4.2';
+const VERSION='0.4.3';
 const now=()=>Math.floor(Date.now()/1000);
 const b64 = bytes => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
 const from64 = v => Uint8Array.from(atob(v.replace(/-/g,'+').replace(/_/g,'/').padEnd(Math.ceil(v.length/4)*4,'=')),c=>c.charCodeAt(0));
@@ -176,11 +176,25 @@ async function ai(req,env,user){
   // Atomic shared counter; denied or failed attempts may consume a slot, but never extra inference.
   const global=await one(env,'INSERT INTO ai_global VALUES(?,1) ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count<30 RETURNING count',day);
   if(!global)fail(429,'El asistente alcanzó su límite diario. Intenta mañana.');
-  try{
-    const result=await env.AI.run(env.AI_MODEL||'@cf/meta/llama-3.1-8b-instruct',{messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No pidas dirección, identidad, contraseñas ni datos privados. No afirmes controlar dispositivos ni realizar cambios. No des contenido sexual explícito, instrucciones peligrosas ni consejos médicos, legales o financieros personalizados. Ante urgencias recomienda ayuda de un adulto de confianza o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:user?512:384,stream:false});
-    const answer=await answerText(result);
-    return json({answer,mode:user?'account':'guest'});
-  }catch(error){const code=aiFailureCode(error,env);console.error(JSON.stringify({event:'home_ai_provider_failed',code}));fail(503,'El proveedor de IA no pudo responder ahora ('+code+'). Inténtalo más tarde.');}
+  const primary=env.AI_MODEL||'@cf/meta/llama-4-scout-17b-16e-instruct';
+  const models=[...new Set([primary,'@cf/ibm-granite/granite-4.0-h-micro'])];
+  const input={messages:[{role:'system',content:'Eres el asistente de AtDev Home. Responde en español claro y apropiado para familias y menores. Ayuda con organización, cocina segura, tareas y explicaciones educativas. No pidas dirección, identidad, contraseñas ni datos privados. No afirmes controlar dispositivos ni realizar cambios. No des contenido sexual explícito, instrucciones peligrosas ni consejos médicos, legales o financieros personalizados. Ante urgencias recomienda ayuda de un adulto de confianza o profesional. Sé breve y honesto.'},{role:'user',content:prompt.trim()}],max_tokens:user?512:384,stream:false};
+  let code='provider';
+  for(let i=0;i<models.length;i++){
+    if(i>0){
+      const retry=await one(env,'INSERT INTO ai_global VALUES(?,1) ON CONFLICT(day) DO UPDATE SET count=count+1 WHERE count<30 RETURNING count',day);
+      if(!retry)break;
+    }
+    try{
+      const answer=await answerText(await env.AI.run(models[i],input));
+      return json({answer,mode:user?'account':'guest'});
+    }catch(error){
+      code=aiFailureCode(error,env);
+      console.error(JSON.stringify({event:'home_ai_provider_failed',code}));
+      if(code!=='model'&&code!=='provider-5028'&&!code.startsWith('ai_empty_'))break;
+    }
+  }
+  fail(503,'El proveedor de IA no pudo responder ahora ('+code+'). Inténtalo más tarde.');
 }
 async function privateKey(env){
   try{
